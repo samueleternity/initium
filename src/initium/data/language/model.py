@@ -24,13 +24,14 @@ class LanguageWorldModel(nn.Module):
 
     def __init__(self, vocab_size: int, *, hidden_size: int = 512,
                  architecture: ArchitectureConfig = ArchitectureConfig(),
-                 action_vocab_size: int | None = None):
+                 action_vocab_size: int | None = None, pad_token_id: int = 0):
         super().__init__()
         if vocab_size < 320:
             raise ValueError("vocabulary must be at least 320 for token-ID input")
         if not architecture.split_graph or architecture.split_graph_variant != "mamba1":
             raise ValueError("this language model assembly requires split-graph Mamba1")
         self.vocab_size = vocab_size
+        self.pad_token_id = int(pad_token_id)
         self.backbone = SplitGraphDNC(
             input_size=vocab_size,
             hidden_size=hidden_size,
@@ -42,6 +43,7 @@ class LanguageWorldModel(nn.Module):
             mamba_d_state=architecture.mamba_d_state,
             mamba_d_conv=architecture.mamba_d_conv,
             mamba_expand=architecture.mamba_expand,
+            activation_checkpointing=architecture.split_graph_activation_checkpointing,
             dnc_enabled=False,
             memory_type=architecture.memory_type,
             workspace_token_id_input=architecture.workspace_token_id_input,
@@ -66,7 +68,7 @@ class LanguageWorldModel(nn.Module):
     def encode(self, token_ids: torch.Tensor, *, reset_state: bool = True):
         if token_ids.ndim != 2:
             raise ValueError("token ids must have shape (batch, time)")
-        valid = token_ids.ne(0)
+        valid = token_ids.ne(self.pad_token_id)
         time_major, state = self.backbone(
             token_ids,
             (None, None, None),

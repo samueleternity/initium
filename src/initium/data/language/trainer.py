@@ -24,6 +24,10 @@ class StepResult:
     step: int
     loss: float
     components: dict[str, float]
+    grad_norm: float = 0.0
+    clipped: bool = False
+    gradient_gate_applied: bool = False
+    loss_gate_applied: bool = False
 
 
 class InterleavedTrainer:
@@ -49,6 +53,7 @@ class InterleavedTrainer:
         self.step_index = 0
         self._pending_lesson_event = False
         self._pending_eval_signals = {}
+        self.last_gradient_group_norms: dict[str, torch.Tensor] = {}
         self.consolidation_anchor = ({
             name: value.detach().float().clone()
             for name, value in model.named_parameters() if value.requires_grad
@@ -163,19 +168,31 @@ class InterleavedTrainer:
             raise FloatingPointError(f"non-finite language objective at step {self.step_index + 1}")
         total.backward()
         params = [parameter for parameter in self.model.parameters() if parameter.grad is not None]
+        all_grad_norms = []
+        grouped_grad_norms: dict[str, list[torch.Tensor]] = {}
+        for name, parameter in self.model.named_parameters():
+            if parameter.grad is None:
+                continue
+            grad_norm_part = parameter.grad.detach().float().norm(2)
+            all_grad_norms.append(grad_norm_part)
+            grouped_grad_norms.setdefault(self._parameter_group(name), []).append(grad_norm_part)
         if self.neuromodulator and self.consolidation_enabled:
             for name, parameter in self.model.named_parameters():
                 if name in self.consolidation_importance and parameter.grad is not None:
                     grad = parameter.grad.detach().float()
                     self.consolidation_importance[name].mul_(0.99).addcmul_(grad, grad, value=0.01)
-        grad_norm = torch.linalg.vector_norm(torch.stack([
-            parameter.grad.detach().float().norm(2) for parameter in params
-        ])) if params else total.new_zeros(())
+        grad_norm = torch.linalg.vector_norm(torch.stack(all_grad_norms)) if all_grad_norms else total.new_zeros(())
         grad_norm_value = float(grad_norm.detach())
         if not math.isfinite(grad_norm_value):
             self.optimizer.zero_grad(set_to_none=True)
             raise FloatingPointError(f"non-finite gradient norm at step {self.step_index + 1}")
+        self.last_gradient_group_norms = {
+            group: torch.linalg.vector_norm(torch.stack(norms)).detach()
+            for group, norms in grouped_grad_norms.items()
+        }
         clipped = self.grad_clip is not None and grad_norm_value > self.grad_clip
+        gradient_gate_applied = False
+        loss_gate_applied = False
         if self.grad_clip is not None:
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
         if self.neuromodulator and self.gradient_gating:
@@ -183,6 +200,7 @@ class InterleavedTrainer:
                     and grad_norm_value > self.gate_kappa * max(self.neuromodulator.gn_ema, 1e-8)):
                 for parameter in params:
                     parameter.grad.mul_(0.25)
+                gradient_gate_applied = True
         loss_value = float(total.detach())
         if (self.neuromodulator and self.loss_outlier_gating
                 and self.neuromodulator.loss_observations >= 2
@@ -191,6 +209,7 @@ class InterleavedTrainer:
             if loss_value > self.neuromodulator.loss_fast + 3.0 * loss_std:
                 for parameter in params:
                     parameter.grad.mul_(0.25)
+                loss_gate_applied = True
         self.optimizer.step()
         self.step_index += 1
         if self.neuromodulator:
@@ -205,8 +224,13 @@ class InterleavedTrainer:
             if self.step_index % self.neuromodulator.update_every == 0:
                 self._pending_lesson_event = False
                 self._pending_eval_signals = {}
-        return StepResult(self.step_index, float(total.detach()),
-                          {name: float(value.detach()) for name, value in means.items()})
+        return StepResult(
+            self.step_index, float(total.detach()),
+            {name: float(value.detach()) for name, value in means.items()},
+            grad_norm=grad_norm_value, clipped=clipped,
+            gradient_gate_applied=gradient_gate_applied,
+            loss_gate_applied=loss_gate_applied,
+        )
 
     def train(self, batches: Iterable[dict[str, object]],
               forward_loss: Callable[[str, object], LossBundle], *, max_steps: int | None = None):

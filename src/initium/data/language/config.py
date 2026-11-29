@@ -31,6 +31,7 @@ class ArchitectureConfig:
     split_graph: bool = True
     split_graph_variant: str = "mamba1"
     split_graph_num_blocks: int = 4
+    split_graph_activation_checkpointing: bool = False
     mamba_d_state: int = 16
     mamba_d_conv: int = 4
     mamba_expand: int = 2
@@ -69,6 +70,7 @@ class ArchitectureConfig:
     fp32: bool = True
     total_steps: int = 130_000
     checkpoint_every: int = 5_000
+    consolidation_anchor_every: int = 5_000
     seed: int = 0
 
     def __post_init__(self):
@@ -88,8 +90,11 @@ class ArchitectureConfig:
             raise ValueError("the standalone language trainer currently supports FP32 only")
         if self.modulation and not self.workspace_parallel_dense:
             raise ValueError("modulation requires the parallel dense workspace")
-        if min(self.total_steps, self.checkpoint_every, self.neuromod_every) < 1:
-            raise ValueError("training/checkpoint/neuromodulator intervals must be positive")
+        if self.modulation and not self.modulation_targets:
+            raise ValueError("enabled modulation requires at least one target")
+        if min(self.total_steps, self.checkpoint_every, self.consolidation_anchor_every,
+               self.neuromod_every) < 1:
+            raise ValueError("training/checkpoint/consolidation/neuromodulator intervals must be positive")
         if (not math.isfinite(self.neuromod_range) or self.neuromod_range < 1
                 or not math.isfinite(self.neuromod_slew) or self.neuromod_slew < 0):
             raise ValueError("neuromodulator range must be >=1 and slew nonnegative")
@@ -131,6 +136,8 @@ class ArchitectureConfig:
             raise ValueError("unknown neuromodulator parameter group")
         if any(not math.isfinite(value) or value < 0 for value in self.modulation_alphas.values()):
             raise ValueError("modulation alpha values must be nonnegative")
+        if any(self.modulation_alphas.get(target, 0.3) > 0.5 for target in ("B", "C", "D")):
+            raise ValueError("B/C/D modulation alphas must be <= 0.5 to keep 1+delta positive")
         if (any(not math.isfinite(value) for value in
                 (self.modulation_lambda, self.modulation_temporal_lambda))
                 or min(self.modulation_lambda, self.modulation_temporal_lambda) < 0):

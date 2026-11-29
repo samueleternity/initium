@@ -14,7 +14,7 @@
   "evaluate_every": 1000,
   "evaluation_batches": 8,
   "max_grad_norm": 1.0,
-  "log_every": 20,
+  "log_every": 200,
   "objective_sampling_weights": {
     "text": 0.7,
     "same_state": 0.1,
@@ -33,6 +33,7 @@
     "split_graph": true,
     "split_graph_variant": "mamba1",
     "split_graph_num_blocks": 4,
+    "split_graph_activation_checkpointing": false,
     "mamba_d_state": 16,
     "mamba_d_conv": 4,
     "mamba_expand": 2,
@@ -67,6 +68,7 @@
     "fp32": true,
     "total_steps": 130000,
     "checkpoint_every": 5000,
+    "consolidation_anchor_every": 5000,
     "seed": 0
   }
 }

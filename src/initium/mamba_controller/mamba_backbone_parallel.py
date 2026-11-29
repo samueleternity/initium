@@ -332,24 +332,38 @@ class _ParallelBlock(nn.Module):
                 mixer.dt_proj.weight @ dtl.transpose(0, 1), "d (b l) -> b d l", b=batch, l=seq
             )
             dt = _F.softplus(dt + mixer.dt_proj.bias.float().view(1, -1, 1))
+            dt_base = dt
             Bm = rearrange(Bm, "(b l) n -> b n l", b=batch, l=seq)
             Cm = rearrange(Cm, "(b l) n -> b n l", b=batch, l=seq)
             if mod.get("dt") is not None:
-                dt = dt * torch.exp(mod["dt"]).transpose(1, 2)
+                dt_scale = torch.exp(mod["dt"])
+                dt = dt * dt_scale.transpose(1, 2)
+            else:
+                dt_scale = None
             if mod.get("a") is not None:
-                s = torch.exp(mod["a"]).unsqueeze(
+                a_scale = torch.exp(mod["a"])
+                s = a_scale.unsqueeze(
                     1
                 )  # (b,1,l): A_bar=exp(s*dt*A), B_bar=dt*B unchanged
                 dt = dt * s
                 Bm = Bm / s
+            else:
+                a_scale = None
             if mod.get("B") is not None:
-                Bm = Bm * (1 + mod["B"]).transpose(1, 2)
+                B_scale = 1 + mod["B"]
+                Bm = Bm * B_scale.transpose(1, 2)
+            else:
+                B_scale = None
             if mod.get("C") is not None:
-                Cm = Cm * (1 + mod["C"]).transpose(1, 2)
+                C_scale = 1 + mod["C"]
+                Cm = Cm * C_scale.transpose(1, 2)
+            else:
+                C_scale = None
             dt = dt.clamp(1e-6, 100.0).contiguous()
             Bm, Cm = Bm.contiguous(), Cm.contiguous()
             A = -torch.exp(mixer.A_log.float())
             if mod.get("D") is not None:
+                D_scale = 1 + mod["D"]
                 y, last = selective_scan_fn(
                     xb,
                     dt,
@@ -363,9 +377,10 @@ class _ParallelBlock(nn.Module):
                     return_last_state=True,
                 )
                 y = (
-                    y + mixer.D.float().view(1, -1, 1) * (1 + mod["D"]).transpose(1, 2) * xb
+                    y + mixer.D.float().view(1, -1, 1) * D_scale.transpose(1, 2) * xb
                 ) * _F.silu(z)
             else:
+                D_scale = None
                 y, last = selective_scan_fn(
                     xb,
                     dt,
@@ -388,7 +403,24 @@ class _ParallelBlock(nn.Module):
         stats = {
             "last_state_norm": last.detach().float().flatten(1).norm(dim=1).mean(),
             "eff_dt_mean": dt.detach().mean(),
+            "output_absmax": result.detach().abs().max(),
         }
+        effective_dt_scale = dt.detach() / dt_base.detach().clamp_min(1e-6)
+        effective_dt_scale = effective_dt_scale.transpose(1, 2)
+        effective_B_scale = torch.ones_like(Bm.transpose(1, 2))
+        if B_scale is not None:
+            effective_B_scale = effective_B_scale * B_scale
+        if a_scale is not None:
+            effective_B_scale = effective_B_scale / a_scale.unsqueeze(-1)
+        for target, scale in (("dt", effective_dt_scale), ("a", a_scale),
+                              ("B", effective_B_scale if B_scale is not None or a_scale is not None else None),
+                              ("C", C_scale), ("D", D_scale)):
+            if scale is not None:
+                scale = scale.detach().float()
+                stats[f"{target}_scale_mean"] = scale.mean()
+                stats[f"{target}_scale_rms"] = scale.square().mean().sqrt()
+                stats[f"{target}_scale_min"] = scale.min()
+                stats[f"{target}_scale_max"] = scale.max()
         return result, stats
 
 

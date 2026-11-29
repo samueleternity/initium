@@ -40,6 +40,8 @@ class ModulationHead(nn.Module):
         a.update(alphas or {})
         if a["a"] > 0.5:
             raise ValueError("alpha_A must be <= 0.5 (keeps A-scale s in ~[0.6, 1.65])")
+        if any(a[target] > 0.5 for target in ("B", "C", "D")):
+            raise ValueError("B/C/D modulation alphas must be <= 0.5 to keep 1+delta positive")
         self.mod_blocks = tuple(int(b) for b in mod_blocks)
         self.targets = tuple(targets)
         self.source = source
@@ -132,6 +134,13 @@ class ModulationHead(nn.Module):
                     v = u * (self.alphas[t] * self.alpha_scale)
                     if rho is not None:
                         v = v * rho
+                    if self.training:
+                        with torch.no_grad():
+                            vd = v.detach()
+                            diag[f"b{b}_{t}_effective_rms"] = (
+                                vd.square().sum() / (denom * vd.shape[-1])
+                            ).sqrt()
+                            diag[f"b{b}_{t}_effective_absmax"] = vd.abs().max()
                     d[t] = v.squeeze(-1) if t == "a" else v
                 result[b] = d
             if rho is not None and self.training:
@@ -140,6 +149,7 @@ class ModulationHead(nn.Module):
                     diag["responsiveness_saturation"] = (
                         (rho.detach().log().abs() > 0.45).float().mean()
                     )
+                    diag["responsiveness_mean"] = rho.detach().mean()
             if self.training:
                 self._aux = reg if (self.lam > 0 or self.temporal_lam > 0) else None
                 self.last_diagnostics = diag

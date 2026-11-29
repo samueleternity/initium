@@ -17,6 +17,11 @@ class JsonlBatchStream:
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         self.batch_size, self.seed, self.split = int(batch_size), int(seed), split
+        self.split_row_count = self._count_split_rows()
+        if self.split_row_count == 0:
+            raise ValueError(
+                f"no JSONL rows found for split {self.split!r} in: {', '.join(self.paths)}"
+            )
         self.epoch = int((state or {}).get("epoch", 0))
         self.order = list((state or {}).get("order", []))
         self.file_cursor = int((state or {}).get("file_cursor", 0))
@@ -24,6 +29,15 @@ class JsonlBatchStream:
         self._rows = None
         if not self.order:
             self._new_epoch_order()
+
+    def _count_split_rows(self) -> int:
+        count = 0
+        for path in self.paths:
+            with Path(path).open(encoding="utf-8") as stream:
+                for line in stream:
+                    if line.strip() and json.loads(line).get("split", "train") == self.split:
+                        count += 1
+        return count
 
     def _new_epoch_order(self):
         self.order = list(range(len(self.paths)))
@@ -41,18 +55,14 @@ class JsonlBatchStream:
 
     def next_batch(self):
         batch = []
-        visited_files = 0
         while len(batch) < self.batch_size:
             if self.file_cursor >= len(self.order):
-                if not batch and visited_files >= len(self.order):
-                    raise ValueError(f"no JSONL rows found for split {self.split!r}")
                 self.epoch += 1
                 self._new_epoch_order()
             if self._rows is None:
                 self._load_current()
             if self.row_cursor >= len(self._rows):
                 self.file_cursor += 1
-                visited_files += 1
                 self.row_cursor = 0
                 self._rows = None
                 continue

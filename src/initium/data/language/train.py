@@ -7,6 +7,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import random
+import time
 
 import torch
 
@@ -23,6 +24,7 @@ from initium.data.language.objectives import (
     same_state_loss,
     transition_loss,
 )
+from initium.data.language.packed_stream import PackedTokenBatchStream
 from initium.data.language.tokenizer import load_tokenizer
 from initium.data.language.trainer import InterleavedTrainer
 from initium.training.neuromodulator import Neuromodulator
@@ -48,10 +50,24 @@ def _parse_args():
     parser.add_argument("--warmup-steps", type=int)
     parser.add_argument("--evaluate-every", type=int)
     parser.add_argument("--evaluation-batches", type=int)
+    parser.add_argument("--evaluation-log-every", type=int,
+                        help="write evaluation metrics this often; must be a multiple of --evaluate-every")
+    parser.add_argument("--evaluation-logging", action=argparse.BooleanOptionalAction, default=True,
+                        help="print and append evaluation reports without changing evaluation-driven updates")
+    parser.add_argument("--diagnostics-jsonl", action=argparse.BooleanOptionalAction, default=True,
+                        help="write per-step diagnostic records to diagnostics.jsonl")
+    parser.add_argument("--workspace-dependency-diagnostics",
+                        action=argparse.BooleanOptionalAction, default=True,
+                        help="compare validation text loss with workspace bypass/shuffled readback")
+    parser.add_argument("--modulation-pathway-diagnostics",
+                        action=argparse.BooleanOptionalAction, default=True,
+                        help="evaluate each active modulation target bypassed individually and all together")
     parser.add_argument("--max-grad-norm", type=float)
     parser.add_argument("--log-every", type=int)
     parser.add_argument("--total-steps", type=int)
     parser.add_argument("--checkpoint-every", type=int)
+    parser.add_argument("--consolidation-anchor-every", type=int,
+                        help="fixed consolidation interval; independent of checkpoint save cadence")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--fp32", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--tokenizer-path", type=str)
@@ -63,6 +79,8 @@ def _parse_args():
     parser.add_argument("--split-graph", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--split-graph-variant", choices=("mamba1",))
     parser.add_argument("--split-graph-num-blocks", type=int)
+    parser.add_argument("--split-graph-activation-checkpointing",
+                        action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--split-graph-mamba-d-state", type=int)
     parser.add_argument("--split-graph-mamba-d-conv", type=int)
     parser.add_argument("--split-graph-mamba-expand", type=int)
@@ -75,6 +93,10 @@ def _parse_args():
 
     parser.add_argument("--modulation", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mod-targets", nargs="+", choices=("dt", "a", "B", "C", "D"))
+    for target in ("dt", "a", "B", "C", "D"):
+        parser.add_argument(f"--modulate-{target.lower()}",
+                            action=argparse.BooleanOptionalAction, default=None,
+                            help=f"enable/disable {target} modulation in addition to --mod-targets")
     parser.add_argument("--mod-blocks", nargs="+", type=int)
     parser.add_argument("--mod-source", choices=("workspace", "backbone", "static"))
     parser.add_argument("--mod-rank", type=int)
@@ -112,6 +134,11 @@ def _batches(paths, batch_size, seed, state=None, split="train"):
     return JsonlBatchStream(paths, batch_size=batch_size, seed=seed, state=state, split=split)
 
 
+def _text_batches(path, token_count, batch_size, sequence_length, seed, state=None):
+    return PackedTokenBatchStream(path, token_count=token_count, batch_size=batch_size,
+                                  sequence_length=sequence_length, seed=seed, state=state)
+
+
 def _optimizer_groups(model, weight_decay, modulation_lr_scale=1.0):
     grouped = {}
     for name, parameter in model.named_parameters():
@@ -130,6 +157,7 @@ def _apply_cli_overrides(config, args):
         "split_graph": "split_graph",
         "split_graph_variant": "split_graph_variant",
         "split_graph_num_blocks": "split_graph_num_blocks",
+        "split_graph_activation_checkpointing": "split_graph_activation_checkpointing",
         "split_graph_mamba_d_state": "mamba_d_state",
         "split_graph_mamba_d_conv": "mamba_d_conv",
         "split_graph_mamba_expand": "mamba_expand",
@@ -159,6 +187,7 @@ def _apply_cli_overrides(config, args):
         "fp32": "fp32",
         "total_steps": "total_steps",
         "checkpoint_every": "checkpoint_every",
+        "consolidation_anchor_every": "consolidation_anchor_every",
         "seed": "seed",
     }
     arch_values = {field: getattr(args, arg) for arg, field in arch_fields.items()
@@ -169,8 +198,21 @@ def _apply_cli_overrides(config, args):
         arch_values["neuromod_combine"] = tuple(args.neuromod_combine)
     elif args.no_neuromod_combine:
         arch_values["neuromod_combine"] = ()
-    if args.mod_targets is not None:
-        arch_values["modulation_targets"] = tuple(args.mod_targets)
+    target_set = set(args.mod_targets if args.mod_targets is not None
+                     else config.architecture.modulation_targets)
+    target_controls = {
+        "dt": args.modulate_dt, "a": args.modulate_a, "B": args.modulate_b,
+        "C": args.modulate_c, "D": args.modulate_d,
+    }
+    for target, enabled in target_controls.items():
+        if enabled is True:
+            target_set.add(target)
+        elif enabled is False:
+            target_set.discard(target)
+    if args.mod_targets is not None or any(value is not None for value in target_controls.values()):
+        arch_values["modulation_targets"] = tuple(
+            target for target in ("dt", "a", "B", "C", "D") if target in target_set
+        )
     if args.mod_blocks is not None:
         arch_values["modulation_blocks"] = tuple(args.mod_blocks)
     alpha_fields = {"dt": args.mod_alpha_dt, "a": args.mod_alpha_a, "B": args.mod_alpha_B,
@@ -307,6 +349,156 @@ def _evaluate_objectives(model, streams, collator, tokenizer, device, batches: i
     return metrics
 
 
+def _evaluate_workspace_dependency(model, stream, collator, device, batches: int):
+    """Measure text-loss change when parallel-workspace readback is removed/shuffled."""
+    backbone = model.backbone
+    if backbone.parallel_workspace is None:
+        return {}
+    stream_state = stream.state_dict()
+    cpu_rng_state = torch.get_rng_state()
+    cuda_rng_state = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
+    rows_by_batch = [stream.next_batch() for _ in range(batches)]
+    old_bypass = backbone.workspace_eval_bypass
+    old_shuffle = backbone.workspace_eval_shuffle_readback
+    was_training = model.training
+    values = {}
+    try:
+        model.eval()
+        for label, bypass, shuffle in (
+            ("full", False, False), ("bypass", True, False), ("shuffle", False, True),
+        ):
+            backbone.workspace_eval_bypass = bypass
+            backbone.workspace_eval_shuffle_readback = shuffle
+            losses = []
+            with torch.inference_mode():
+                for rows in rows_by_batch:
+                    batch = collator.text(rows)
+                    output = model(batch["input_ids"].to(device))
+                    losses.append(float(causal_lm_loss(
+                        output.logits, batch["labels"].to(device)
+                    )))
+            values[f"workspace_{label}_text_loss"] = sum(losses) / max(len(losses), 1)
+    finally:
+        backbone.workspace_eval_bypass = old_bypass
+        backbone.workspace_eval_shuffle_readback = old_shuffle
+        model.train(was_training)
+        stream.load_state_dict(stream_state)
+        torch.set_rng_state(cpu_rng_state)
+        if cuda_rng_state is not None:
+            torch.cuda.set_rng_state_all(cuda_rng_state)
+    full = values["workspace_full_text_loss"]
+    values["workspace_bypass_loss_delta"] = values["workspace_bypass_text_loss"] - full
+    values["workspace_shuffle_loss_delta"] = values["workspace_shuffle_text_loss"] - full
+    values["workspace_dependency_drop"] = values["workspace_bypass_loss_delta"] / max(abs(full), 1e-8)
+    values["workspace_shuffle_dependency_drop"] = (
+        values["workspace_shuffle_loss_delta"] / max(abs(full), 1e-8)
+    )
+    return values
+
+
+def _evaluate_modulation_pathways(model, stream, collator, device, batches: int):
+    """Compare full modulation against one-target and all-target bypasses.
+
+    Every condition uses identical validation windows. Runtime bypass controls
+    are restored afterward and never participate in training or checkpoint state.
+    """
+    backbone = model.backbone
+    head = getattr(backbone, "modulation_head", None)
+    if head is None or not head.targets:
+        return {}
+    targets = tuple(head.targets)
+    stream_state = stream.state_dict()
+    cpu_rng_state = torch.get_rng_state()
+    cuda_rng_state = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
+    rows_by_batch = [stream.next_batch() for _ in range(batches)]
+    old_mode = backbone.eval_modulation_mode
+    old_bypass_targets = set(backbone.eval_modulation_bypass_targets)
+    was_training = model.training
+    values = {}
+    conditions = [("full", set())]
+    conditions.extend((f"without_{target}", {target}) for target in targets)
+    conditions.append(("without_all", set(targets)))
+    try:
+        model.eval()
+        for label, disabled in conditions:
+            backbone.eval_modulation_mode = "off" if label == "without_all" else "checkpoint"
+            backbone.eval_modulation_bypass_targets = disabled
+            losses = []
+            with torch.inference_mode():
+                for rows in rows_by_batch:
+                    batch = collator.text(rows)
+                    output = model(batch["input_ids"].to(device))
+                    losses.append(float(causal_lm_loss(
+                        output.logits, batch["labels"].to(device)
+                    )))
+            values[f"modulation_{label}_text_loss"] = sum(losses) / max(len(losses), 1)
+    finally:
+        backbone.eval_modulation_mode = old_mode
+        backbone.eval_modulation_bypass_targets = old_bypass_targets
+        model.train(was_training)
+        stream.load_state_dict(stream_state)
+        torch.set_rng_state(cpu_rng_state)
+        if cuda_rng_state is not None:
+            torch.cuda.set_rng_state_all(cuda_rng_state)
+    full = values["modulation_full_text_loss"]
+    for target in targets:
+        values[f"modulation_{target}_bypass_loss_delta"] = (
+            values[f"modulation_without_{target}_text_loss"] - full
+        )
+    values["modulation_all_bypass_loss_delta"] = (
+        values["modulation_without_all_text_loss"] - full
+    )
+    return values
+
+
+def _module_diagnostics(module) -> dict[str, float]:
+    if not module:
+        return {}
+    result = {}
+    for name, value in module.items():
+        if torch.is_tensor(value) and value.numel() == 1:
+            result[name] = float(value.detach().float().cpu())
+        elif isinstance(value, (float, int)):
+            result[name] = float(value)
+    return result
+
+
+def _runtime_diagnostics(model, trainer, device) -> dict:
+    backbone = model.backbone
+    modulation = getattr(backbone, "modulation_head", None)
+    pws = getattr(backbone, "parallel_workspace", None)
+    ssm = getattr(backbone.backbone, "last_modulation_stats", {})
+    learning_rates = {}
+    for group in trainer.optimizer.param_groups:
+        learning_rates[group.get("nm_group", "backbone")] = float(group["lr"])
+    report = {
+        "neuromodulator": (trainer.neuromodulator.diagnostics()
+                           if trainer.neuromodulator else {}),
+        "neuromodulator_multipliers": (trainer.neuromodulator.multipliers()
+                                       if trainer.neuromodulator else {}),
+        "gradient_group_norms": _module_diagnostics(
+            getattr(trainer, "last_gradient_group_norms", {})
+        ),
+        "learning_rates": learning_rates,
+        "parallel_workspace": _module_diagnostics(getattr(pws, "last_diag", {})),
+        "modulation": _module_diagnostics(getattr(modulation, "last_diagnostics", {})),
+        "modulation_ssm": _module_diagnostics(ssm),
+        "modulation_alpha_scale": (float(modulation.alpha_scale)
+                                   if modulation is not None else None),
+    }
+    if device.type == "cuda":
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+        report["cuda_memory_mb"] = {
+            "allocated": torch.cuda.memory_allocated(device) / 1e6,
+            "reserved": torch.cuda.memory_reserved(device) / 1e6,
+            "peak_allocated": torch.cuda.max_memory_allocated(device) / 1e6,
+            "peak_reserved": torch.cuda.max_memory_reserved(device) / 1e6,
+            "free": free_bytes / 1e6,
+            "total": total_bytes / 1e6,
+        }
+    return report
+
+
 def main():
     args = _parse_args()
     config = _apply_cli_overrides(LanguageRunConfig.load(args.config), args)
@@ -316,6 +508,10 @@ def main():
         setattr(args, name, getattr(config, name))
     if args.batch_size < 1 or args.evaluate_every < 1 or args.evaluation_batches < 1:
         raise SystemExit("batch size and evaluation intervals must be positive")
+    if args.evaluation_log_every is None:
+        args.evaluation_log_every = args.evaluate_every
+    if args.evaluation_log_every < 1 or args.evaluation_log_every % args.evaluate_every:
+        raise SystemExit("--evaluation-log-every must be a positive multiple of --evaluate-every")
     architecture = config.architecture
     random.seed(config.seed)
     torch.manual_seed(config.seed)
@@ -325,10 +521,31 @@ def main():
     manifest_path = args.corpus_manifest.resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     corpus_root = manifest_path.parent
-    train_shards = [corpus_root / p for p in manifest["shards"].get("train", [])]
-    validation_shards = [corpus_root / p for p in manifest["shards"].get("validation", [])]
+    tokenizer_metadata = manifest.get("tokenizer", {})
+    manifest_tokenizer_path = (manifest.get("tokenizer_path")
+                               or tokenizer_metadata.get("path"))
+    if args.tokenizer_path is None and manifest_tokenizer_path:
+        candidate = Path(manifest_tokenizer_path)
+        if not candidate.is_absolute():
+            candidate = corpus_root / candidate
+        config = replace(config, tokenizer_path=str(candidate.resolve()))
+    if args.vocab_size is None and tokenizer_metadata.get("vocab_size"):
+        config = replace(config, vocab_size=int(tokenizer_metadata["vocab_size"]))
+    token_format = manifest.get("token_format", "jsonl")
+    if token_format == "uint16-little-endian-flat-v1":
+        packed_paths = manifest.get("packed_tokens", {})
+        train_shards = [corpus_root / packed_paths["train"]] if "train" in packed_paths else []
+        validation_shards = ([corpus_root / packed_paths["validation"]]
+                             if "validation" in packed_paths else [])
+        text_token_counts = manifest.get("token_counts", {})
+    elif token_format == "jsonl":
+        train_shards = [corpus_root / p for p in manifest.get("shards", {}).get("train", [])]
+        validation_shards = [corpus_root / p for p in manifest.get("shards", {}).get("validation", [])]
+        text_token_counts = {}
+    else:
+        raise SystemExit(f"unsupported corpus token format {token_format!r}")
     if not train_shards or not validation_shards:
-        raise SystemExit("corpus manifest must contain train and validation shards")
+        raise SystemExit("corpus manifest must contain train and validation token data")
     tokenizer_path = Path(config.tokenizer_path)
     if not tokenizer_path.is_absolute():
         tokenizer_path = Path.cwd() / tokenizer_path
@@ -362,8 +579,10 @@ def main():
         if value <= 0:
             raise SystemExit(f"active objective {name!r} needs a positive sampling weight")
 
-    model = LanguageWorldModel(vocab_size, hidden_size=config.hidden_size,
-                               architecture=architecture).to(device=device, dtype=torch.float32)
+    model = LanguageWorldModel(
+        vocab_size, hidden_size=config.hidden_size, architecture=architecture,
+        pad_token_id=tokenizer.token_to_id("<pad>"),
+    ).to(device=device, dtype=torch.float32)
     optimizer = torch.optim.AdamW(
         _optimizer_groups(model, args.weight_decay, architecture.modulation_lr_scale),
         lr=args.learning_rate,
@@ -410,11 +629,22 @@ def main():
         "device": str(device),
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    diagnostics_path = args.output_dir / "diagnostics.jsonl"
+    (args.output_dir / "diagnostics_config.json").write_text(json.dumps({
+        "workspace_dependency_diagnostics": args.workspace_dependency_diagnostics,
+        "modulation_pathway_diagnostics": args.modulation_pathway_diagnostics,
+        "evaluation_batches": args.evaluation_batches,
+        "log_every": args.log_every,
+        "evaluation_log_every": args.evaluation_log_every,
+        "evaluation_logging": args.evaluation_logging,
+        "diagnostics_jsonl": args.diagnostics_jsonl,
+    }, indent=2) + "\n", encoding="utf-8")
     (args.output_dir / "resolved_config.json").write_text(
         json.dumps(run_config, indent=2) + "\n", encoding="utf-8"
     )
     if not args.resume:
         (args.output_dir / "evaluations.jsonl").write_text("", encoding="utf-8")
+        diagnostics_path.write_text("", encoding="utf-8")
     checkpoint_path = args.output_dir / "latest.pt"
     saved_data_state = {}
     prior_validation = None
@@ -432,9 +662,18 @@ def main():
     else:
         saved_sampler_state = None
 
-    streams = {name: _batches(paths, args.batch_size, config.seed + i * 37,
-                              saved_data_state.get(name))
-               for i, (name, paths) in enumerate(sources.items()) if name in available}
+    streams = {}
+    for i, (name, paths) in enumerate(sources.items()):
+        if name not in available:
+            continue
+        if name == "text" and token_format == "uint16-little-endian-flat-v1":
+            streams[name] = _text_batches(
+                paths[0], int(text_token_counts["train_tokens"]), args.batch_size,
+                config.max_sequence_tokens, config.seed + i * 37, saved_data_state.get(name),
+            )
+        else:
+            streams[name] = _batches(paths, args.batch_size, config.seed + i * 37,
+                                     saved_data_state.get(name))
     validation_paths = {
         "text": validation_shards,
         "same_state": [world_root / "state_views.jsonl"] if world_root else [],
@@ -442,16 +681,31 @@ def main():
         "logic": [world_root / "logic.jsonl"] if world_root else [],
         "dialogue": [path.resolve() for path in args.dialogue_jsonl],
     }
-    validation_streams = {
-        name: _batches(validation_paths[name], args.batch_size, config.seed + 909 + i * 41,
-                       saved_data_state.get(f"validation_{name}"), split="validation")
-        for i, name in enumerate(available)
-    }
+    validation_streams = {}
+    for i, name in enumerate(available):
+        if name == "text" and token_format == "uint16-little-endian-flat-v1":
+            validation_streams[name] = _text_batches(
+                validation_paths[name][0], int(text_token_counts["validation_tokens"]),
+                args.batch_size, config.max_sequence_tokens, config.seed + 909 + i * 41,
+                saved_data_state.get("validation_text"),
+            )
+        else:
+            validation_streams[name] = _batches(
+                validation_paths[name], args.batch_size, config.seed + 909 + i * 41,
+                saved_data_state.get(f"validation_{name}"), split="validation",
+            )
     sampler_rng = random.Random(config.seed + trainer.step_index)
     if saved_sampler_state is not None:
         sampler_rng.setstate(saved_sampler_state)
     print(f"device={device} vocab={vocab_size} objectives={','.join(available)} "
           f"steps={architecture.total_steps} start={trainer.step_index}", flush=True)
+
+    window_started = time.perf_counter()
+    window_eval_seconds = 0.0
+    window_steps = 0
+    window_text_tokens = 0
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
 
     while trainer.step_index < architecture.total_steps:
         names = list(streams)
@@ -461,8 +715,9 @@ def main():
             rows = [row for row in rows if row.get("split", "train") == "train"]
             if not rows:
                 continue
-        eval_signals = ({"retention_drop": pending_retention_drop}
-                        if pending_lesson_event else {})
+        eval_signals = {}
+        if pending_lesson_event:
+            eval_signals["retention_drop"] = pending_retention_drop
         result = trainer.step(
             {objective: rows},
             lambda name, batch: _forward_loss(model, collator, tokenizer, device, name, batch),
@@ -470,26 +725,122 @@ def main():
             eval_signals=eval_signals,
         )
         pending_retention_drop, pending_lesson_event = 0.0, False
+        window_steps += 1
+        if objective == "text":
+            window_text_tokens += sum(len(row["input_ids"]) for row in rows)
         if result.step % args.log_every == 0:
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            elapsed = max(time.perf_counter() - window_started - window_eval_seconds, 1e-9)
+            runtime_diag = _runtime_diagnostics(model, trainer, device)
+            memory = runtime_diag.get("cuda_memory_mb", {})
+            steps_per_second = window_steps / elapsed
+            eta_hours = max(architecture.total_steps - result.step, 0) / max(steps_per_second, 1e-9) / 3600
+            rate_summary = (
+                f" optimizer_steps/s={steps_per_second:.2f}"
+                f" text_tokens/s={window_text_tokens / elapsed:.0f}"
+                f" ETA_hours={eta_hours:.1f}"
+            )
             components = " ".join(f"{name}={value:.4f}" for name, value in result.components.items())
-            print(f"step={result.step} loss={result.loss:.5f} objective={objective} {components}", flush=True)
+            diag_parts = [
+                f"grad_norm={result.grad_norm:.4g}",
+                f"clipped={int(result.clipped)}",
+                f"grad_gate={int(result.gradient_gate_applied)}",
+                f"loss_gate={int(result.loss_gate_applied)}",
+            ]
+            if runtime_diag["modulation_alpha_scale"] is not None:
+                diag_parts.append(f"mod_alpha_scale={runtime_diag['modulation_alpha_scale']:.3f}")
+            if memory:
+                diag_parts.append(
+                    "cuda_mb="
+                    f"alloc:{memory['allocated']:.0f}/peak:{memory['peak_allocated']:.0f} "
+                    f"reserved:{memory['reserved']:.0f}/peak:{memory['peak_reserved']:.0f} "
+                    f"free:{memory['free']:.0f}/{memory['total']:.0f}"
+                )
+            if runtime_diag["neuromodulator_multipliers"]:
+                mults = runtime_diag["neuromodulator_multipliers"]
+                nm_state = runtime_diag["neuromodulator"]
+                diag_parts.append(
+                    "neuromod=" + ",".join(f"{k}:{v:.3f}" for k, v in sorted(mults.items()))
+                    + f" loss_ema:{nm_state.get('loss_fast') or 0:.4g}"
+                    + f"/{nm_state.get('loss_slow') or 0:.4g}"
+                    + f" grad_ema:{nm_state.get('gn_ema') or 0:.4g}"
+                    + f" clipped_ema:{nm_state.get('clipped_ema') or 0:.3f}"
+                )
+            if runtime_diag["gradient_group_norms"]:
+                diag_parts.append(
+                    "grad_groups=" + ",".join(
+                        f"{k}:{v:.3g}" for k, v in sorted(runtime_diag["gradient_group_norms"].items())
+                    )
+                )
+            diag_parts.append(
+                "lr=" + ",".join(f"{k}:{v:.2e}" for k, v in sorted(runtime_diag["learning_rates"].items()))
+            )
+            for label in ("parallel_workspace", "modulation", "modulation_ssm"):
+                metrics = runtime_diag[label]
+                if metrics:
+                    diag_parts.append(
+                        label + "=" + ",".join(f"{k}:{v:.3g}" for k, v in sorted(metrics.items()))
+                    )
+            print(
+                f"step={result.step} loss={result.loss:.5f} objective={objective} {components}"
+                f"{rate_summary} " + " ".join(diag_parts), flush=True
+            )
+            if args.diagnostics_jsonl:
+                with diagnostics_path.open("a", encoding="utf-8") as report:
+                    report.write(json.dumps({
+                        "step": result.step, "objective": objective, "loss": result.loss,
+                        "components": result.components, "optimizer_steps_per_second": steps_per_second,
+                        "text_token_positions_per_second": window_text_tokens / elapsed,
+                        "gradient_norm": result.grad_norm, "clipped": result.clipped,
+                        "gradient_gate_applied": result.gradient_gate_applied,
+                        "loss_gate_applied": result.loss_gate_applied,
+                        **runtime_diag,
+                    }, sort_keys=True) + "\n")
+            window_started = time.perf_counter()
+            window_eval_seconds = 0.0
+            window_steps = 0
+            window_text_tokens = 0
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
         evaluate_now = result.step % args.evaluate_every == 0
         if evaluate_now:
+            eval_started = time.perf_counter()
             validation_metrics = _evaluate_objectives(model, validation_streams, collator,
                                                       tokenizer, device, args.evaluation_batches)
+            if args.workspace_dependency_diagnostics and "text" in validation_streams:
+                workspace_metrics = _evaluate_workspace_dependency(
+                    model, validation_streams["text"], collator, device, args.evaluation_batches,
+                )
+                validation_metrics.update(workspace_metrics)
             validation_loss = validation_metrics["text_loss"]
             retention_drop = (max(0.0, (validation_loss - prior_validation) / max(prior_validation, 1e-8))
                               if prior_validation is not None else 0.0)
             pending_retention_drop = retention_drop
             pending_lesson_event = architecture.neuromod_retention_control
             prior_validation = validation_loss
-            print(f"step={result.step} validation={json.dumps(validation_metrics, sort_keys=True)} "
-                  f"retention_drop={retention_drop:.5f}", flush=True)
-            with (args.output_dir / "evaluations.jsonl").open("a", encoding="utf-8") as report:
-                report.write(json.dumps({"step": result.step, **validation_metrics}) + "\n")
+            if args.evaluation_logging and result.step % args.evaluation_log_every == 0:
+                if args.modulation_pathway_diagnostics:
+                    validation_metrics.update(_evaluate_modulation_pathways(
+                        model, validation_streams["text"], collator, device,
+                        args.evaluation_batches,
+                    ))
+                print(f"step={result.step} validation={json.dumps(validation_metrics, sort_keys=True)} "
+                      f"retention_drop={retention_drop:.5f}", flush=True)
+                with (args.output_dir / "evaluations.jsonl").open("a", encoding="utf-8") as report:
+                    report.write(json.dumps({"step": result.step, **validation_metrics}) + "\n")
+                if args.diagnostics_jsonl:
+                    with diagnostics_path.open("a", encoding="utf-8") as report:
+                        report.write(json.dumps({
+                            "step": result.step, "event": "evaluation",
+                            "validation": validation_metrics, "retention_drop": retention_drop,
+                        }, sort_keys=True) + "\n")
+            window_eval_seconds += time.perf_counter() - eval_started
+        if (trainer.consolidation_enabled
+                and result.step % architecture.consolidation_anchor_every == 0):
+            trainer.refresh_consolidation_anchor()
         checkpoint_now = result.step % architecture.checkpoint_every == 0
         if checkpoint_now:
-            trainer.refresh_consolidation_anchor()
             data_state = {name: stream.state_dict() for name, stream in streams.items()}
             data_state.update({f"validation_{name}": stream.state_dict()
                                for name, stream in validation_streams.items()})

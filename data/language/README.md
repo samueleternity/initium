@@ -12,9 +12,10 @@ corpus when trained for more steps.
    user-supplied manifest. It normalizes text, redacts common email/phone
    patterns, filters short/noisy rows, exact-deduplicates documents, assigns a
    deterministic 98/1/1 document split, trains a byte-level BPE tokenizer on
-   train text only, writes tokenized JSONL shards, and records licenses and
-   token counts. It never downloads data. Supply only material whose license
-   permits this use; inspect the emitted report and held-out splits.
+   train text only, writes flat little-endian uint16 token streams plus
+   compressed document-provenance indexes, and records licenses and token
+   counts. It never downloads data. Supply only material whose license permits
+   this use; inspect the emitted report and held-out splits.
 2. `state_records.py` builds a symbolic transition curriculum with exact before
    and after states, actions, independently rendered same-state text views, and
    logic labels. This teaches consistency within that simulator; it is not
@@ -47,30 +48,83 @@ corpus when trained for more steps.
 
 ## Build the corpus
 
-Create a JSONL manifest (paths are relative to the manifest):
+Create a JSONL manifest (paths are relative to the manifest). Each source file
+must contain one complete document per line; plain UTF-8 and `.gz` UTF-8 files
+are supported. Do not split a book into arbitrary short lines, because a line
+is treated as a document for deduplication and train/validation/test assignment.
 
 ```json
 {"path":"sources/books.txt","license":"CC-BY-4.0","source":"books-v1"}
 ```
 
-Install the optional tokenizer dependency and build shards:
+Install the project and optional tokenizer dependency, then build the corpus.
+For a large corpus, build on Colab's local `/content` disk, not in the mounted
+Drive folder. Keep compressed sources and the manifest in Drive, copy them to
+`/content`, and point the manifest at those local files:
 
-```powershell
-pip install -e ".[text]"
-python tools/build_language_corpus.py data/language/sources.jsonl data/language/build --vocab-size 32000
-python tools/build_language_world_data.py data/language/build/world --count 10000 --seed 0
+```bash
+pip install -e '.[text]'
+python tools/build_language_corpus.py /content/language-input/sources.jsonl /content/language-build --vocab-size 32000 --token-format uint16
+python tools/build_language_world_data.py /content/language-build/world --count 10000 --seed 0
 ```
 
-Input text files are treated as one document per line. This keeps deterministic
-document-level splits and deduplication meaningful. Inspect
-`build/corpus_manifest.json`. Supply licensed dialogue JSONL shards, one
+Input text files are treated as one document per line; `.gz` text sources are
+accepted too. This keeps deterministic document-level splits and deduplication
+meaningful. The default `--token-format uint16` writes about 2 bytes per token
+to `tokens/{train,validation,test}.u16`; the compressed document index preserves
+each row's source, license, and token offsets. Inspect
+`build/corpus_manifest.json`. The flat uint16 representation uses about 6 GB
+for 3 billion tokens, before the tokenizer, compressed provenance index, world
+data, and checkpoints. The builder also needs temporary uncompressed text on
+local disk while it deduplicates documents and trains the tokenizer. Check
+`/content` free space before building. After inspecting the manifest, copy the
+build to Drive for persistence; before training in a new runtime, copy the
+corpus back to `/content`. Colab runtimes are temporary and mounted-Drive
+small-file I/O is slower than local-disk I/O.
+
+To reuse a compatible external fast tokenizer, provide its `tokenizer.json`:
+`--tokenizer-json /path/to/tokenizer.json`. It must contain the required
+language markers (`<pad>`, `<unk>`, `<eos>`, role markers, and state markers),
+have no more than 65,536 IDs for uint16, and be the exact tokenizer later
+passed to training. The runner uses the tokenizer's actual pad ID when masking
+sequences; it does not assume padding is token ID zero.
+
+For a streaming Hugging Face dataset, `tools/build_streaming_hf_corpus.py`
+downloads no full text copy: it streams, tokenizes in batches, and writes
+trainer-compatible packed files, provenance indexes, tokenizer JSON, and a
+manifest. Example: `pip install datasets transformers tqdm`, then
+`python tools/build_streaming_hf_corpus.py --dataset Zyphra/dclm-dedup
+--tokenizer EleutherAI/gpt-neox-20b --output /content/dclm_3b
+--target-tokens 3000000000`. It assigns document IDs to 98/1/1 train,
+validation, and test splits and counts one `<eos>` per document in the exact
+token budget.
+
+For dialogue, `tools/build_oasst_dialogue.py` converts the OpenAssistant
+message-tree dataset into the runner's conversation JSONL format. It keeps
+English, non-deleted, positively reviewed, non-synthetic messages, preserves
+the dataset's train/validation split, and emits one root-to-assistant-leaf
+branch per conversation. The dataset is listed as Apache-2.0; keep its source
+and license attribution in the output metadata.
+
+Supply licensed dialogue JSONL shards, one
 conversation per line, with `conversation_id`, `split` (`train`, `validation`,
 or `test`), and `turns` containing `{ "role": ..., "content": ... }` objects.
 Keep held-out conversations separate by `split`.
 
-```powershell
+```bash
 python -m initium.data.language.train --config data/language/run_config.json --corpus-manifest data/language/build/corpus_manifest.json --world-data-dir data/language/build/world --dialogue-jsonl data/language/dialogue.jsonl --output-dir data/language/runs/langall-M-N1-N2-N3-N5-N4
 ```
+
+On Colab, replace the data paths with `/content/language-build/...`, set
+`--tokenizer-path /content/language-build/tokenizer/tokenizer.json`, and write
+the output directory under mounted Drive. First do a short GPU fit/throughput
+check, for example `--batch-size 2 --max-sequence-tokens 1024
+--split-graph-activation-checkpointing --total-steps 500
+--checkpoint-every 100 --evaluate-every 100`. A 15 GB T4 may not fit the
+default FP32 batch of 16 at 2048 tokens. Measure peak VRAM and tokens/sec on
+your runtime before settling on a batch size and estimating the full run.
+Checkpoint to Drive and leave enough free space for a checkpoint and its
+temporary save copy.
 
 The supplied config enables all five objectives, so all five streams are
 required. The run writes `latest.pt`, `resolved_config.json`, and per-objective
@@ -78,6 +132,21 @@ validation losses to `evaluations.jsonl`. Resume with `--resume` followed by the
 `latest.pt` path. Checkpoints fingerprint the tokenizer and every source file,
 and preserve model/optimizer state, neuromodulator state, RNG state, objective
 samplers, consolidation anchors, and data cursors.
+
+The runner writes periodic throughput and runtime diagnostics to stdout and
+`diagnostics.jsonl`: optimizer steps/sec, text token positions/sec, gradient
+norm/clipping and gate events, current/peak CUDA memory, neuromodulator EMAs,
+group multipliers and learning rates, parallel-workspace write/readback metrics,
+per-parameter-group gradient norms, and per-target modulation RMS/saturation,
+effective `dt`/A/B/C/D scales, output magnitude, and SSM state norms. At fixed
+evaluation intervals it also
+compares held-out text loss with full workspace readback, workspace bypass, and
+shuffled readback. At reported evaluations, modulation diagnostics compare full
+modulation with each active target removed individually and all targets removed
+together, on the same validation windows. A positive `modulation_<target>_bypass_loss_delta`
+means removing that target increased loss. These ablations are observational
+diagnostics and do not change the optimizer or neuromodulator updates. Disable
+the extra forward passes with `--no-modulation-pathway-diagnostics`.
 
 Core-style overrides include `--split-graph-num-blocks`,
 `--split-graph-mamba-d-state`, `--workspace-num-slots`,
@@ -87,9 +156,30 @@ Core-style overrides include `--split-graph-num-blocks`,
 `--neuromod-groups`, `--batch-size`, `--hidden-size`, `--lr`, `--lr-min`,
 `--warmup-steps`, `--total-steps`, and `--checkpoint-every`. Run
 `initium-train-language --help` for the full list. Overrides are validated and
-stored in `resolved_config.json`; changing one produces a different checkpoint
-fingerprint. Split-graph Mamba1, FP32, and token-ID input are fixed requirements
-for this model assembly; block count and Mamba state sizes are configurable.
+stored in `resolved_config.json`. Training-affecting changes produce a different
+checkpoint fingerprint; the output cadence flags described below are safe to
+change while resuming. Split-graph Mamba1, FP32, and token-ID input are fixed
+requirements for this model assembly; block count and Mamba state sizes are
+configurable.
+
+The modulation head supports the Mamba-1 `dt`, scalar `a` (A-timescale), `B`,
+`C`, and `D` pathways. Keep the existing `dt` target and add input-integration
+and readout modulation with `--modulate-b --modulate-c`; alternatively set the
+full target list explicitly with `--mod-targets dt B C`. The `a` and `D`
+pathways can be enabled with `--modulate-a` and `--modulate-d`. Each target has
+an independent `--mod-alpha-*` bound. B/C/D are bounded multiplicative changes
+to their base parameters; A modulation is a positive scalar timescale paired
+with inverse B scaling. These options change model parameters and require a
+new run (or an explicitly compatible warm start), not an ordinary resume.
+
+When resuming, reporting and save cadence can be adjusted without changing the
+training fingerprint: use `--log-every`, `--checkpoint-every`,
+`--evaluation-log-every`, `--no-evaluation-logging`, or
+`--no-diagnostics-jsonl`. `--evaluation-log-every` only controls printed/saved
+evaluation reports and their observational ablations. Evaluations still run at `--evaluate-every`, whose text
+loss feeds retention control and therefore remains checkpoint-critical when
+retention control is enabled. Checkpoint writes are now independent of the
+fixed `--consolidation-anchor-every` training cadence.
 
 ## Architecture candidate
 

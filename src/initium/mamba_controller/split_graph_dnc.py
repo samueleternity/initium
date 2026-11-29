@@ -931,6 +931,7 @@ class SplitGraphDNC(nn.Module):
         self.parallel_workspace: ParallelWorkspace | None = None
         self.modulation_head = None
         self.eval_modulation_mode = "checkpoint"  # runtime only: checkpoint | off | shuffle
+        self.eval_modulation_bypass_targets: set[str] = set()
         if modulation_enabled and not workspace_parallel_dense:
             raise ValueError("modulation requires workspace_parallel_dense")
         if workspace_parallel_dense:
@@ -1062,6 +1063,15 @@ class SplitGraphDNC(nn.Module):
 
         def fn(h, aux):
             mod = head(h, aux.get("readout"), valid_mask, aux.get("route_code"))
+            disabled_targets = self.eval_modulation_bypass_targets
+            if disabled_targets:
+                mod = {
+                    block: {target: value for target, value in values.items()
+                            if target not in disabled_targets}
+                    for block, values in mod.items()
+                }
+                if not any(values for values in mod.values()):
+                    return None
             if shuffle and h.shape[0] > 1:
                 mod = {b: {t: v.roll(1, 0) for t, v in d.items()} for b, d in mod.items()}
             return mod

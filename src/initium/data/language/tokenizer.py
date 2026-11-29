@@ -47,6 +47,4 @@ def load_tokenizer(path: str | Path):
     missing = [token for token in SPECIAL_TOKENS if tokenizer.token_to_id(token) is None]
     if missing:
         raise ValueError(f"tokenizer is missing required special tokens: {missing}")
-    if tokenizer.token_to_id("<pad>") != 0:
-        raise ValueError("the model token-ID input path requires <pad> to have token ID 0")
     return tokenizer

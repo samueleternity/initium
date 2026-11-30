@@ -48,7 +48,9 @@ class ParallelWorkspace(nn.Module):
         chunk: int = 32,
         moe_feed: bool = False,
         readback_prediction_lambda: float = 0.0,
+        read_before_write: bool = False,
         retrieval_lambda: float = 0.0,
+        retrieval_mode: str = "lag",
         retrieval_min_lag: int = 8,
         retrieval_max_lag: int = 128,
         retrieval_queries: int = 8,
@@ -62,6 +64,8 @@ class ParallelWorkspace(nn.Module):
             raise ValueError("readback prediction loss weight must be finite and nonnegative")
         if not math.isfinite(retrieval_lambda) or retrieval_lambda < 0:
             raise ValueError("retrieval loss weight must be finite and nonnegative")
+        if retrieval_mode not in {"lag", "content", "key_value"}:
+            raise ValueError("retrieval mode must be one of: lag, content, key_value")
         if min(retrieval_min_lag, retrieval_queries, retrieval_negatives) < 1:
             raise ValueError("retrieval lag, query count, and negative count must be positive")
         if retrieval_max_lag <= retrieval_min_lag:
@@ -90,19 +94,21 @@ class ParallelWorkspace(nn.Module):
         nn.init.zeros_(self.Wo.weight)
         nn.init.zeros_(self.Wo.bias)
         self.moe_feed = bool(moe_feed)
+        self.read_before_write = bool(read_before_write)
         self.readback_prediction_lambda = float(readback_prediction_lambda)
         self.readback_predictor = (
             nn.Linear(d_model, d_model, bias=False)
             if self.readback_prediction_lambda > 0 else None
         )
         self.retrieval_lambda = float(retrieval_lambda)
+        self.retrieval_mode = retrieval_mode
         self.retrieval_min_lag = int(retrieval_min_lag)
         self.retrieval_max_lag = int(retrieval_max_lag)
         self.retrieval_queries = int(retrieval_queries)
         self.retrieval_negatives = int(retrieval_negatives)
         self.retrieval_temperature = float(retrieval_temperature)
         self.retrieval_query = (
-            nn.Linear(d_model + 32, d_model, bias=False)
+            nn.Linear(d_model + (32 if retrieval_mode == "lag" else 0), d_model, bias=False)
             if self.retrieval_lambda > 0 else None
         )
         self.retrieval_key = (
@@ -111,9 +117,15 @@ class ParallelWorkspace(nn.Module):
         )
         self.retrieval_lag_embedding = (
             nn.Embedding(self.retrieval_max_lag + 1, 32)
-            if self.retrieval_lambda > 0 else None
+            if self.retrieval_lambda > 0 and retrieval_mode == "lag" else None
+        )
+        self.retrieval_value = (
+            nn.Linear(d_model, d_model, bias=False)
+            if self.retrieval_lambda > 0 and retrieval_mode == "key_value" else None
         )
         self._aux_loss: torch.Tensor | None = None
+        self.last_retrieval_readout: torch.Tensor | None = None
+        self.last_retrieval_hidden: torch.Tensor | None = None
         if self.moe_feed:
             self.moe_norm = nn.LayerNorm(d_model)
             self.Wm = nn.Linear(d_model, d_model, bias=False)
@@ -124,18 +136,22 @@ class ParallelWorkspace(nn.Module):
 
     def forward(self, h, state, valid_mask=None, bypass=False, shuffle_readback=False, routed=None):
         self._aux_loss = None
+        self.last_retrieval_readout = None
+        self.last_retrieval_hidden = None
         seg = 128
         if torch.is_grad_enabled() or h.shape[1] <= seg:
             result = self._forward_seg(h, state, valid_mask, bypass, shuffle_readback, routed)
-            if (not self.training and not bypass and self.retrieval_query is not None
-                    and result[2].get("readout") is not None):
+            self.last_retrieval_readout = result[2].get("retrieval_readout")
+            self.last_retrieval_hidden = result[2].get("retrieval_hidden")
+            if (not self.training and self.retrieval_query is not None
+                    and result[2].get("retrieval_readout") is not None):
                 retrieval_loss = self._retrieval_objective(
-                    h, result[2]["readout"], valid_mask, deterministic=True
+                    h, result[2]["retrieval_readout"], valid_mask, deterministic=True
                 )
                 if retrieval_loss is not None:
                     self.last_diag["retrieval_loss"] = retrieval_loss.detach()
             return result
-        deltas, readouts = [], []
+        deltas, readouts, retrieval_readouts, retrieval_hiddens = [], [], [], []
         diagnostic_sums: dict[str, torch.Tensor] = {}
         diagnostic_weight = h.new_zeros((), dtype=torch.float32)
         for s in range(0, h.shape[1], seg):
@@ -151,6 +167,10 @@ class ParallelWorkspace(nn.Module):
             deltas.append(d)
             if "readout" in aux:
                 readouts.append(aux["readout"])
+            if "retrieval_readout" in aux:
+                retrieval_readouts.append(aux["retrieval_readout"])
+            if "retrieval_hidden" in aux:
+                retrieval_hiddens.append(aux["retrieval_hidden"])
             if self.last_diag:
                 weight = (
                     segment_mask.float().sum()
@@ -167,18 +187,33 @@ class ParallelWorkspace(nn.Module):
                 name: value / diagnostic_weight for name, value in diagnostic_sums.items()
             }
         full_readout = torch.cat(readouts, 1) if readouts else None
-        if self.retrieval_query is not None and not bypass and full_readout is not None:
+        self.last_retrieval_readout = (
+            torch.cat(retrieval_readouts, 1) if retrieval_readouts else None
+        )
+        self.last_retrieval_hidden = (
+            torch.cat(retrieval_hiddens, 1) if retrieval_hiddens else None
+        )
+        if self.retrieval_query is not None and self.last_retrieval_readout is not None:
             retrieval_loss = self._retrieval_objective(
-                h, full_readout, valid_mask, deterministic=True
+                h, self.last_retrieval_readout, valid_mask, deterministic=True
             )
             if retrieval_loss is not None:
                 self.last_diag["retrieval_loss"] = retrieval_loss.detach()
-        return torch.cat(deltas, 1), state, ({"readout": full_readout} if full_readout is not None else {})
+        aux = {"readout": full_readout} if full_readout is not None else {}
+        if self.last_retrieval_readout is not None:
+            aux["retrieval_readout"] = self.last_retrieval_readout
+            aux["retrieval_hidden"] = self.last_retrieval_hidden
+        return torch.cat(deltas, 1), state, aux
 
     def _retrieval_objective(self, h, readout, valid_mask, *, deterministic: bool):
-        """Lag-conditioned contrastive recall of prior hidden states from readback."""
+        """Run the selected lag, content-cued, or key/value retrieval objective."""
         if self.retrieval_query is None:
             return None
+        if self.retrieval_mode in {"content", "key_value"}:
+            return self._content_retrieval_objective(
+                h, readout, valid_mask, deterministic=deterministic,
+                key_value=self.retrieval_mode == "key_value",
+            )
         with torch.autocast(device_type=h.device.type, enabled=False):
             h, readout = h.float(), readout.float()
             valid = (
@@ -253,6 +288,77 @@ class ParallelWorkspace(nn.Module):
                 logits, torch.zeros(logits.shape[0], dtype=torch.long, device=h.device)
             )
 
+    def _content_retrieval_objective(self, h, readout, valid_mask, *, deterministic, key_value):
+        """Retrieve the content-matched past item, optionally its paired next-state value."""
+        with torch.autocast(device_type=h.device.type, enabled=False):
+            h, readout = h.float(), readout.float()
+            valid = (torch.ones(h.shape[:2], device=h.device, dtype=torch.bool)
+                     if valid_mask is None else valid_mask.to(device=h.device, dtype=torch.bool))
+            rows = []
+            needed_negatives = min(
+                self.retrieval_negatives,
+                self.retrieval_max_lag - self.retrieval_min_lag,
+            )
+            for batch_index in range(h.shape[0]):
+                valid_length = int(valid[batch_index].sum().item())
+                # Key/value mode uses the token after the key as its associated value.
+                first_anchor = self.retrieval_min_lag + needed_negatives + int(key_value)
+                if valid_length <= first_anchor:
+                    continue
+                eligible = valid_length - first_anchor
+                count = min(self.retrieval_queries, eligible)
+                if deterministic:
+                    anchors = torch.linspace(
+                        first_anchor, valid_length - 1, steps=count
+                    ).round().long().unique().tolist()
+                else:
+                    anchors = (torch.randperm(eligible, device="cpu")[:count] + first_anchor).tolist()
+                for anchor in anchors:
+                    max_lag = min(self.retrieval_max_lag, anchor - int(key_value))
+                    positions = list(range(anchor - max_lag, anchor - self.retrieval_min_lag + 1))
+                    if not positions:
+                        continue
+                    cue = h[batch_index, anchor].detach()
+                    candidate_keys = h[batch_index, positions].detach()
+                    # The cue defines a deterministic content-based positive. This label is
+                    # stop-gradient; the workspace readout must learn to recover it.
+                    positive_i = int((
+                        F.normalize(candidate_keys, dim=-1) @ F.normalize(cue, dim=-1)
+                    ).argmax())
+                    negative_positions = [p for i, p in enumerate(positions) if i != positive_i]
+                    negative_count = min(needed_negatives, len(negative_positions))
+                    if negative_count == 0:
+                        continue
+                    if deterministic:
+                        indices = torch.linspace(
+                            0, len(negative_positions) - 1, steps=negative_count
+                        ).round().long().unique().tolist()
+                    else:
+                        indices = torch.randperm(len(negative_positions), device="cpu")[:negative_count].tolist()
+                    selected = [positions[positive_i], *(negative_positions[i] for i in indices)]
+                    rows.append((batch_index, anchor, selected, cue))
+            if not rows:
+                return None
+            batch_ids = torch.tensor([row[0] for row in rows], device=h.device, dtype=torch.long)
+            anchor_ids = torch.tensor([row[1] for row in rows], device=h.device, dtype=torch.long)
+            candidate_ids = torch.tensor([row[2] for row in rows], device=h.device, dtype=torch.long)
+            cues = torch.stack([row[3] for row in rows])
+            # The cue defines the positive index and is used by workspace attention;
+            # it is deliberately absent from the retrieval scoring head input.
+            query = self.retrieval_query(readout[batch_ids, anchor_ids])
+            if key_value:
+                # Candidate positions encode keys; their following states are values.
+                values = self.retrieval_value(h[batch_ids[:, None], candidate_ids + 1].detach())
+                logits = (F.normalize(query, dim=-1).unsqueeze(1)
+                          * F.normalize(values, dim=-1)).sum(-1) / self.retrieval_temperature
+            else:
+                keys = self.retrieval_key(h[batch_ids[:, None], candidate_ids].detach())
+                logits = (F.normalize(query, dim=-1).unsqueeze(1)
+                          * F.normalize(keys, dim=-1)).sum(-1) / self.retrieval_temperature
+            return F.cross_entropy(
+                logits, torch.zeros(logits.shape[0], dtype=torch.long, device=h.device)
+            )
+
     def _forward_seg(
         self, h, state, valid_mask=None, bypass=False, shuffle_readback=False, routed=None
     ):
@@ -273,16 +379,33 @@ class ParallelWorkspace(nn.Module):
                 self._scan_tril_mask,
             )
             new_state = c[:, -1]
-            if bypass:
-                return torch.zeros_like(h), new_state, {}
-            cr = self.readout_norm(c)
-            if shuffle_readback and cr.shape[0] > 1:
-                cr = cr.roll(1, 0)
+            previous_c = torch.cat((state.float().unsqueeze(1), c[:, :-1]), dim=1)
+            cr_after_write = self.readout_norm(c)
+            cr_before_write = self.readout_norm(previous_c)
+            if shuffle_readback:
+                if cr_after_write.shape[0] > 1:
+                    cr_after_write = cr_after_write.roll(1, 0)
+                    cr_before_write = cr_before_write.roll(1, 0)
+                elif self.num_slots > 1:
+                    cr_after_write = cr_after_write.roll(1, 2)
+                    cr_before_write = cr_before_write.roll(1, 2)
             alpha = (
                 self.Wq(h if rd is None else h + rd) @ self.read_keys.t() * self.scale
             ).softmax(-1)
-            r = torch.einsum("bts,btsd->btd", alpha, cr)
-            delta = torch.sigmoid(self.read_gate) * self.Wo(r)
+            readout_after_write = torch.einsum("bts,btsd->btd", alpha, cr_after_write)
+            readout_before_write = torch.einsum("bts,btsd->btd", alpha, cr_before_write)
+            r = readout_before_write if self.read_before_write else readout_after_write
+            delta = (
+                torch.zeros_like(h) if bypass
+                else torch.sigmoid(self.read_gate) * self.Wo(r)
+            )
+            causal_retrieval = (
+                self.read_before_write or self.retrieval_mode in {"content", "key_value"}
+            )
+            retrieval_readout = (
+                torch.zeros_like(readout_before_write)
+                if bypass else (readout_before_write if causal_retrieval else r)
+            )
             readback_prediction_loss = None
             retrieval_loss = None
             auxiliary_terms = []
@@ -309,7 +432,7 @@ class ParallelWorkspace(nn.Module):
                 )
             if self.training and self.retrieval_query is not None:
                 retrieval_loss = self._retrieval_objective(
-                    h, r, valid_mask, deterministic=False
+                    h, retrieval_readout, valid_mask, deterministic=False
                 )
                 if retrieval_loss is not None:
                     auxiliary_terms.append(self.retrieval_lambda * retrieval_loss)
@@ -382,7 +505,11 @@ class ParallelWorkspace(nn.Module):
                         if retrieval_loss is not None else {}
                     ),
                 }
-        aux = {"readout": r}
+        aux = {
+            "readout": r,
+            "retrieval_readout": retrieval_readout,
+            "retrieval_hidden": h,
+        }
         if torch.is_grad_enabled():
             si = w.argmax(-1)
             aux["written"] = c.gather(

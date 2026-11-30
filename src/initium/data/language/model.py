@@ -55,7 +55,9 @@ class LanguageWorldModel(nn.Module):
             workspace_readback_prediction_lambda=(
                 architecture.workspace_readback_prediction_lambda
             ),
+            workspace_read_before_write=architecture.workspace_read_before_write,
             workspace_retrieval_lambda=architecture.workspace_retrieval_lambda,
+            workspace_retrieval_mode=architecture.workspace_retrieval_mode,
             workspace_retrieval_min_lag=architecture.workspace_retrieval_min_lag,
             workspace_retrieval_max_lag=architecture.workspace_retrieval_max_lag,
             workspace_retrieval_queries=architecture.workspace_retrieval_queries,
@@ -101,6 +103,14 @@ class LanguageWorldModel(nn.Module):
         modulation_loss = head.pop_aux_loss() if head is not None else None
         workspace = getattr(self.backbone, "parallel_workspace", None)
         workspace_loss = workspace.pop_aux_loss() if workspace is not None else None
+        if workspace is not None:
+            workspace.last_retrieval_readout = None
+            workspace.last_retrieval_hidden = None
+        # The split-graph keeps forward auxiliaries for diagnostics. They may
+        # contain autograd tensors; the language adapter has consumed them by
+        # this point, so release those references before the next optimizer step.
+        if hasattr(self.backbone, "_ws_aux"):
+            self.backbone._ws_aux = {}
         losses = [loss for loss in (modulation_loss, workspace_loss) if loss is not None]
         return sum(losses[1:], losses[0]) if losses else None
 

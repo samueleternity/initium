@@ -20,6 +20,11 @@ def canonical_config_hash(config: dict) -> str:
     config, keeping old checkpoints resumable when only output cadence changes.
     """
     compatible = json.loads(json.dumps(config))
+    # Defaults introduced with the optional synthetic key/value workspace task
+    # preserve resume compatibility for checkpoints written before that task.
+    compatible.setdefault("workspace_kv_retrieval_weight", 0.1)
+    compatible.setdefault("loss_weights", {}).setdefault("workspace_kv", 0.0)
+    compatible.setdefault("objective_sampling_weights", {}).setdefault("workspace_kv", 0.0)
     compatible.pop("log_every", None)
     compatible.pop("checkpoint_every", None)
     compatible.pop("evaluation_log_every", None)
@@ -27,6 +32,7 @@ def canonical_config_hash(config: dict) -> str:
     compatible.pop("diagnostics_jsonl", None)
     architecture = compatible.get("architecture")
     if isinstance(architecture, dict):
+        architecture.setdefault("workspace_read_before_write", False)
         # Old runs refreshed consolidation anchors at checkpoint boundaries.
         # Preserve that learned schedule when loading their checkpoints.
         architecture.setdefault(

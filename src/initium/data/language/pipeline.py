@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 
 
-OBJECTIVES = ("text", "same_state", "transition", "logic", "dialogue")
+OBJECTIVES = ("text", "same_state", "transition", "logic", "dialogue", "workspace_kv")
 
 
 def interleave_objectives(iterators: dict, weights: dict[str, float], *, seed: int = 0):

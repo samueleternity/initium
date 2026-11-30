@@ -92,3 +92,29 @@ class LanguageCollator:
             target = row["labels"][:self.max_length]
             labels[index, :len(target)] = torch.tensor(target, dtype=torch.long)
         return {"input_ids": ids, "attention_mask": masks, "labels": labels}
+
+    def workspace_key_value(self, rows):
+        """Collate explicit delayed key/value recall examples and answer-only labels."""
+        sequences = [list(row["input_ids"]) for row in rows]
+        if any(len(sequence) > self.max_length for sequence in sequences):
+            raise ValueError("workspace key/value sequence exceeds max_sequence_tokens")
+        ids, mask = _pad(sequences, pad_id=self.pad_id)
+        labels = torch.full_like(ids, -100)
+        for batch_index, row in enumerate(rows):
+            answer_position = int(row["answer_position"])
+            if not 0 < answer_position < len(sequences[batch_index]):
+                raise ValueError("workspace key/value answer position must follow its query")
+            labels[batch_index, answer_position] = int(row["answer_token_id"])
+        candidate_count = len(rows[0]["value_positions"])
+        if candidate_count < 2 or any(len(row["value_positions"]) != candidate_count for row in rows):
+            raise ValueError("workspace key/value batches require the same count of >=2 candidate values")
+        return {
+            "input_ids": ids,
+            "attention_mask": mask,
+            "labels": labels,
+            "query_positions": torch.tensor([row["query_position"] for row in rows], dtype=torch.long),
+            "value_positions": torch.tensor([row["value_positions"] for row in rows], dtype=torch.long),
+            "target_indices": torch.tensor([row["target_index"] for row in rows], dtype=torch.long),
+            "answer_positions": torch.tensor([row["answer_position"] for row in rows], dtype=torch.long),
+            "answer_token_ids": torch.tensor([row["answer_token_id"] for row in rows], dtype=torch.long),
+        }

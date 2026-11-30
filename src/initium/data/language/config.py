@@ -15,6 +15,7 @@ class LossWeights:
     transition: float = 0.1
     logic: float = 0.1
     dialogue: float = 0.25
+    workspace_kv: float = 0.0
 
     def __post_init__(self):
         values = asdict(self)
@@ -43,7 +44,9 @@ class ArchitectureConfig:
     workspace_key_dim: int = 64
     workspace_scan_chunk: int = 32
     workspace_readback_prediction_lambda: float = 0.0
+    workspace_read_before_write: bool = False
     workspace_retrieval_lambda: float = 0.0
+    workspace_retrieval_mode: str = "lag"
     workspace_retrieval_min_lag: int = 8
     workspace_retrieval_max_lag: int = 128
     workspace_retrieval_queries: int = 8
@@ -97,6 +100,7 @@ class ArchitectureConfig:
             raise ValueError("workspace readback prediction weight must be finite and nonnegative")
         if (not math.isfinite(self.workspace_retrieval_lambda)
                 or self.workspace_retrieval_lambda < 0
+                or self.workspace_retrieval_mode not in {"lag", "content", "key_value"}
                 or min(self.workspace_retrieval_min_lag, self.workspace_retrieval_queries,
                        self.workspace_retrieval_negatives) < 1
                 or self.workspace_retrieval_max_lag <= self.workspace_retrieval_min_lag
@@ -198,9 +202,10 @@ class LanguageRunConfig:
     evaluation_batches: int = 8
     max_grad_norm: float = 1.0
     log_every: int = 20
+    workspace_kv_retrieval_weight: float = 0.1
     objective_sampling_weights: dict[str, float] = field(default_factory=lambda: {
         "text": 0.70, "same_state": 0.10, "transition": 0.10, "logic": 0.05,
-        "dialogue": 0.05,
+        "dialogue": 0.05, "workspace_kv": 0.0,
     })
     loss_weights: LossWeights = field(default_factory=LossWeights)
     architecture: ArchitectureConfig = field(default_factory=ArchitectureConfig)
@@ -220,6 +225,14 @@ class LanguageRunConfig:
         if any(not math.isfinite(value) or value < 0
                for value in self.objective_sampling_weights.values()):
             raise ValueError("objective sampling weights must be nonnegative")
+        if (not math.isfinite(self.workspace_kv_retrieval_weight)
+                or self.workspace_kv_retrieval_weight < 0):
+            raise ValueError("workspace key/value retrieval weight must be finite and nonnegative")
+        if self.loss_weights.workspace_kv > 0:
+            if not self.architecture.workspace_parallel_dense:
+                raise ValueError("workspace key/value task requires the parallel workspace")
+            if not self.architecture.workspace_read_before_write:
+                raise ValueError("workspace key/value task requires workspace_read_before_write")
 
     def to_dict(self) -> dict:
         return asdict(self)

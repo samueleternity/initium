@@ -233,7 +233,9 @@ def _build_split_graph(c: _Cfg, input_dim, hidden, nr_cells, cell_size, read_hea
         workspace_readback_prediction_lambda=c.get(
             "workspace_readback_prediction_lambda", 0.0
         ),
+        workspace_read_before_write=c.get("workspace_read_before_write", False),
         workspace_retrieval_lambda=c.get("workspace_retrieval_lambda", 0.0),
+        workspace_retrieval_mode=c.get("workspace_retrieval_mode", "lag"),
         workspace_retrieval_min_lag=c.get("workspace_retrieval_min_lag", 8),
         workspace_retrieval_max_lag=c.get("workspace_retrieval_max_lag", 128),
         workspace_retrieval_queries=c.get("workspace_retrieval_queries", 8),

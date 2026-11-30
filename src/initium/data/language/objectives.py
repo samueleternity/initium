@@ -73,12 +73,13 @@ class LossBundle:
     transition: torch.Tensor | None = None
     logic: torch.Tensor | None = None
     dialogue: torch.Tensor | None = None
+    workspace_kv: torch.Tensor | None = None
     auxiliary: torch.Tensor | None = None
 
     def total(self, weights: LossWeights = LossWeights()) -> torch.Tensor:
         available = {"text": self.text, "same_state": self.same_state,
                      "transition": self.transition, "logic": self.logic,
-                     "dialogue": self.dialogue}
+                     "dialogue": self.dialogue, "workspace_kv": self.workspace_kv}
         terms = [value * getattr(weights, name) for name, value in available.items()
                  if value is not None and getattr(weights, name) > 0]
         if self.auxiliary is not None:

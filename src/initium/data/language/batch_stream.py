@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import gzip
 from pathlib import Path
 import random
 
@@ -33,7 +34,7 @@ class JsonlBatchStream:
     def _count_split_rows(self) -> int:
         count = 0
         for path in self.paths:
-            with Path(path).open(encoding="utf-8") as stream:
+            with self._open(path) as stream:
                 for line in stream:
                     if line.strip() and json.loads(line).get("split", "train") == self.split:
                         count += 1
@@ -48,10 +49,17 @@ class JsonlBatchStream:
 
     def _load_current(self):
         index = self.order[self.file_cursor]
-        with Path(self.paths[index]).open(encoding="utf-8") as stream:
+        with self._open(self.paths[index]) as stream:
             self._rows = [row for line in stream if line.strip()
                           if (row := json.loads(line)).get("split", "train") == self.split]
         random.Random(self.seed + self.epoch * 1_000_003 + index).shuffle(self._rows)
+
+    @staticmethod
+    def _open(path):
+        path = Path(path)
+        if path.suffix == ".gz":
+            return gzip.open(path, "rt", encoding="utf-8")
+        return path.open(encoding="utf-8")
 
     def next_batch(self):
         batch = []

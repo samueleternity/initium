@@ -158,7 +158,8 @@ class InterleavedTrainer:
         losses = [forward_loss(name, batch) for name, batch in objective_batches.items()]
         components: dict[str, list[torch.Tensor]] = {}
         for bundle in losses:
-            for name in ("text", "same_state", "transition", "logic", "dialogue", "auxiliary"):
+            for name in ("text", "same_state", "transition", "logic", "dialogue",
+                         "workspace_kv", "auxiliary"):
                 value = getattr(bundle, name)
                 if value is not None:
                     components.setdefault(name, []).append(value)

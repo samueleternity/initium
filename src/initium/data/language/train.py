@@ -27,6 +27,10 @@ from initium.data.language.objectives import (
 from initium.data.language.packed_stream import PackedTokenBatchStream
 from initium.data.language.tokenizer import load_tokenizer
 from initium.data.language.trainer import InterleavedTrainer
+from initium.data.language.workspace_key_value import (
+    answer_accuracy as workspace_kv_answer_accuracy,
+    key_value_retrieval_loss,
+)
 from initium.training.neuromodulator import Neuromodulator
 
 
@@ -39,6 +43,8 @@ def _parse_args():
                         help="directory containing state_views.jsonl, transitions.jsonl, logic.jsonl")
     parser.add_argument("--dialogue-jsonl", type=Path, nargs="+", default=[],
                         help="one or more licensed multi-turn dialogue JSONL shards")
+    parser.add_argument("--workspace-kv-data-dir", type=Path,
+                        help="directory with train/validation/test JSONL(.gz) from build_workspace_key_value.py")
     parser.add_argument("--output-dir", type=Path, default=Path("data/language/runs/candidate"))
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -92,8 +98,13 @@ def _parse_args():
     parser.add_argument("--workspace-scan-chunk", type=int)
     parser.add_argument("--workspace-readback-prediction-lambda", type=float,
                         help="weight causal next-step prediction from workspace readback; 0 disables it")
+    parser.add_argument("--workspace-read-before-write", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="broadcast the cue-conditioned read from prior slots before writing the current token")
     parser.add_argument("--workspace-retrieval-lambda", type=float,
-                        help="weight lag-conditioned contrastive recall from workspace readback; 0 disables it")
+                        help="weight the selected contrastive workspace retrieval objective; 0 disables it")
+    parser.add_argument("--workspace-retrieval-mode", choices=("lag", "content", "key_value"),
+                        help="retrieval task: lag-conditioned recall, content-cued past-state retrieval, or explicit key/value retrieval")
     parser.add_argument("--workspace-retrieval-min-lag", type=int)
     parser.add_argument("--workspace-retrieval-max-lag", type=int)
     parser.add_argument("--workspace-retrieval-queries", type=int,
@@ -101,6 +112,11 @@ def _parse_args():
     parser.add_argument("--workspace-retrieval-negatives", type=int,
                         help="number of prior hidden-state negatives per retrieval query")
     parser.add_argument("--workspace-retrieval-temperature", type=float)
+    parser.add_argument("--workspace-kv-retrieval-weight", type=float,
+                        help="contrastive readback-to-value loss weight for explicit synthetic key/value examples")
+    parser.add_argument("--workspace-kv-dependency-diagnostics",
+                        action=argparse.BooleanOptionalAction, default=True,
+                        help="evaluate synthetic key/value answer/retrieval with full, bypassed, and shuffled workspace readback")
 
     parser.add_argument("--modulation", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mod-targets", nargs="+", choices=("dt", "a", "B", "C", "D"))
@@ -146,7 +162,7 @@ def _parse_args():
     parser.add_argument("--neuromod-retention-control", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--neuromod-loss-outlier-gating", action=argparse.BooleanOptionalAction, default=None)
 
-    for name in ("text", "same-state", "transition", "logic", "dialogue"):
+    for name in ("text", "same-state", "transition", "logic", "dialogue", "workspace-kv"):
         dest = name.replace("-", "_")
         parser.add_argument(f"--{name}-loss-weight", dest=f"{dest}_loss_weight", type=float)
         parser.add_argument(f"--{name}-sampling-weight", dest=f"{dest}_sampling_weight", type=float)
@@ -191,7 +207,9 @@ def _apply_cli_overrides(config, args):
         "workspace_key_dim": "workspace_key_dim",
         "workspace_scan_chunk": "workspace_scan_chunk",
         "workspace_readback_prediction_lambda": "workspace_readback_prediction_lambda",
+        "workspace_read_before_write": "workspace_read_before_write",
         "workspace_retrieval_lambda": "workspace_retrieval_lambda",
+        "workspace_retrieval_mode": "workspace_retrieval_mode",
         "workspace_retrieval_min_lag": "workspace_retrieval_min_lag",
         "workspace_retrieval_max_lag": "workspace_retrieval_max_lag",
         "workspace_retrieval_queries": "workspace_retrieval_queries",
@@ -225,6 +243,8 @@ def _apply_cli_overrides(config, args):
     }
     arch_values = {field: getattr(args, arg) for arg, field in arch_fields.items()
                    if getattr(args, arg) is not None}
+    if args.workspace_kv_data_dir is not None and args.workspace_read_before_write is None:
+        arch_values["workspace_read_before_write"] = True
     if args.neuromod_combine is not None and args.no_neuromod_combine:
         raise SystemExit("use either --neuromod-combine or --no-neuromod-combine")
     if args.neuromod_combine is not None:
@@ -275,25 +295,28 @@ def _apply_cli_overrides(config, args):
         "evaluate_every": "evaluate_every", "evaluation_batches": "evaluation_batches",
         "max_grad_norm": "max_grad_norm", "log_every": "log_every",
         "max_sequence_tokens": "max_sequence_tokens",
+        "workspace_kv_retrieval_weight": "workspace_kv_retrieval_weight",
     }
     root_values = {field: getattr(args, arg) for arg, field in root_fields.items()
                    if getattr(args, arg) is not None}
     if args.seed is not None:
         root_values["seed"] = args.seed
     weight_fields = {name: getattr(args, f"{name}_loss_weight")
-                     for name in ("text", "same_state", "transition", "logic", "dialogue")}
+                     for name in ("text", "same_state", "transition", "logic", "dialogue",
+                                  "workspace_kv")}
     if any(value is not None for value in weight_fields.values()):
         root_values["loss_weights"] = replace(
             config.loss_weights, **{name: value for name, value in weight_fields.items()
                                     if value is not None}
         )
     sampling = dict(config.objective_sampling_weights)
-    for name in ("text", "same_state", "transition", "logic", "dialogue"):
+    for name in ("text", "same_state", "transition", "logic", "dialogue", "workspace_kv"):
         value = getattr(args, f"{name}_sampling_weight")
         if value is not None:
             sampling[name] = value
     if any(getattr(args, f"{name}_sampling_weight") is not None
-           for name in ("text", "same_state", "transition", "logic", "dialogue")):
+           for name in ("text", "same_state", "transition", "logic", "dialogue",
+                        "workspace_kv")):
         root_values["objective_sampling_weights"] = sampling
     if "seed" in root_values:
         arch_values["seed"] = root_values["seed"]
@@ -373,6 +396,27 @@ def _forward_loss(model, collator, tokenizer, device, objective, rows, *, split=
         output = model(ids)
         auxiliary = model.pop_modulation_aux_loss()
         return LossBundle(dialogue=causal_lm_loss(output.logits, labels), auxiliary=auxiliary)
+    if objective == "workspace_kv":
+        batch = collator.workspace_key_value(rows)
+        ids = batch["input_ids"].to(device)
+        output = model(ids)
+        workspace = getattr(model.backbone, "parallel_workspace", None)
+        if workspace is None:
+            raise RuntimeError("workspace key/value examples require an active parallel workspace")
+        retrieval_loss, retrieval_accuracy, _ = key_value_retrieval_loss(
+            workspace.last_retrieval_readout,
+            workspace.last_retrieval_hidden,
+            batch,
+            temperature=workspace.retrieval_temperature,
+        )
+        answer_acc = workspace_kv_answer_accuracy(output.logits, batch)
+        workspace.last_diag["explicit_kv_retrieval_loss"] = retrieval_loss.detach()
+        workspace.last_diag["explicit_kv_retrieval_accuracy"] = retrieval_accuracy.detach()
+        workspace.last_diag["explicit_kv_answer_accuracy"] = answer_acc.detach()
+        answer_loss = causal_lm_loss(output.logits, batch["labels"].to(device))
+        auxiliary = _sum_auxiliary_losses(model.pop_modulation_aux_loss())
+        task_loss = answer_loss + collator.workspace_kv_retrieval_weight * retrieval_loss
+        return LossBundle(workspace_kv=task_loss, auxiliary=auxiliary)
     raise ValueError(f"unknown objective {objective!r}")
 
 
@@ -382,6 +426,7 @@ def _evaluate_objectives(model, streams, collator, tokenizer, device, batches: i
     with torch.inference_mode():
         for objective, stream in streams.items():
             values = []
+            task_diagnostics = []
             for _ in range(batches):
                 rows = stream.next_batch()
                 bundle = _forward_loss(model, collator, tokenizer, device, objective, rows,
@@ -389,7 +434,17 @@ def _evaluate_objectives(model, streams, collator, tokenizer, device, batches: i
                 value = getattr(bundle, objective)
                 if value is not None:
                     values.append(float(value))
+                    if objective == "workspace_kv":
+                        task_diagnostics.append(_module_diagnostics(
+                            getattr(model.backbone.parallel_workspace, "last_diag", {})
+                        ))
             metrics[f"{objective}_loss"] = sum(values) / max(len(values), 1)
+            if task_diagnostics:
+                names = set().union(*(row.keys() for row in task_diagnostics))
+                for name in names:
+                    observed = [row[name] for row in task_diagnostics if name in row]
+                    if observed:
+                        metrics[f"{name}"] = sum(observed) / len(observed)
     model.train()
     return metrics
 
@@ -450,6 +505,46 @@ def _evaluate_workspace_dependency(
         observed = [row[name] for row in full_workspace_diagnostics if name in row]
         if observed:
             values[f"workspace_{name}"] = sum(observed) / len(observed)
+    return values
+
+
+def _evaluate_workspace_kv_dependency(
+    model, rows_by_batch, collator, tokenizer, device
+):
+    """Measure explicit key/value answer and recall dependence on shared readback."""
+    backbone = model.backbone
+    workspace = getattr(backbone, "parallel_workspace", None)
+    if workspace is None or not rows_by_batch:
+        return {}
+    old_bypass = backbone.workspace_eval_bypass
+    old_shuffle = backbone.workspace_eval_shuffle_readback
+    was_training = model.training
+    values = {}
+    try:
+        model.eval()
+        for label, bypass, shuffle in (
+            ("full", False, False), ("bypass", True, False), ("shuffle", False, True),
+        ):
+            backbone.workspace_eval_bypass = bypass
+            backbone.workspace_eval_shuffle_readback = shuffle
+            reports = []
+            with torch.inference_mode():
+                for rows in rows_by_batch:
+                    _forward_loss(model, collator, tokenizer, device, "workspace_kv", rows)
+                    reports.append(_module_diagnostics(workspace.last_diag))
+            for metric in (
+                "explicit_kv_answer_accuracy", "explicit_kv_retrieval_accuracy",
+                "explicit_kv_retrieval_loss",
+            ):
+                observed = [report[metric] for report in reports if metric in report]
+                if observed:
+                    values[f"workspace_kv_{label}_{metric.removeprefix('explicit_kv_')}"] = (
+                        sum(observed) / len(observed)
+                    )
+    finally:
+        backbone.workspace_eval_bypass = old_bypass
+        backbone.workspace_eval_shuffle_readback = old_shuffle
+        model.train(was_training)
     return values
 
 
@@ -614,17 +709,21 @@ def main():
     if vocab_size != config.vocab_size:
         raise SystemExit(f"config vocab_size={config.vocab_size} but tokenizer has {vocab_size}")
     collator = LanguageCollator(tokenizer, max_length=config.max_sequence_tokens)
+    collator.workspace_kv_retrieval_weight = config.workspace_kv_retrieval_weight
 
     sources = {"text": train_shards}
     world_root = args.world_data_dir.resolve() if args.world_data_dir else None
+    workspace_kv_root = args.workspace_kv_data_dir.resolve() if args.workspace_kv_data_dir else None
     sources.update({
         "same_state": [world_root / "state_views.jsonl"] if world_root else [],
         "transition": [world_root / "transitions.jsonl"] if world_root else [],
         "logic": [world_root / "logic.jsonl"] if world_root else [],
         "dialogue": [path.resolve() for path in args.dialogue_jsonl],
+        "workspace_kv": ([workspace_kv_root / "train.jsonl.gz"]
+                          if workspace_kv_root else []),
     })
     weights = config.loss_weights
-    for objective in ("text", "same_state", "transition", "logic", "dialogue"):
+    for objective in ("text", "same_state", "transition", "logic", "dialogue", "workspace_kv"):
         if (getattr(weights, objective) > 0
                 and (not sources[objective] or not all(Path(p).is_file() for p in sources[objective]))):
             raise SystemExit(f"enabled objective {objective!r} is missing its data file(s)")
@@ -679,6 +778,13 @@ def main():
         name: [file_sha256(path) for path in paths]
         for name, paths in sources.items() if paths and all(Path(path).is_file() for path in paths)
     }
+    workspace_kv_test_path = (
+        workspace_kv_root / "test.jsonl.gz"
+        if workspace_kv_root and (workspace_kv_root / "test.jsonl.gz").is_file()
+        else None
+    )
+    if workspace_kv_test_path is not None:
+        input_hashes["workspace_kv_test"] = [file_sha256(workspace_kv_test_path)]
     run_config = config.to_dict() | {
         "corpus_manifest_sha256": file_sha256(manifest_path),
         "input_hashes": input_hashes,
@@ -743,6 +849,8 @@ def main():
         "transition": [world_root / "transitions.jsonl"] if world_root else [],
         "logic": [world_root / "logic.jsonl"] if world_root else [],
         "dialogue": [path.resolve() for path in args.dialogue_jsonl],
+        "workspace_kv": ([workspace_kv_root / "validation.jsonl.gz"]
+                         if workspace_kv_root else []),
     }
     validation_streams = {}
     for i, name in enumerate(available):
@@ -767,6 +875,15 @@ def main():
             text_validation_stream.next_batch() for _ in range(args.evaluation_batches)
         ]
         text_validation_stream.load_state_dict(validation_state)
+    workspace_kv_diagnostic_rows = None
+    if (args.workspace_kv_dependency_diagnostics
+            and "workspace_kv" in validation_streams):
+        kv_validation_stream = validation_streams["workspace_kv"]
+        validation_state = kv_validation_stream.state_dict()
+        workspace_kv_diagnostic_rows = [
+            kv_validation_stream.next_batch() for _ in range(args.evaluation_batches)
+        ]
+        kv_validation_stream.load_state_dict(validation_state)
     sampler_rng = random.Random(config.seed + trainer.step_index)
     if saved_sampler_state is not None:
         sampler_rng.setstate(saved_sampler_state)
@@ -888,6 +1005,10 @@ def main():
                     args.evaluation_batches, fixed_rows=workspace_diagnostic_rows,
                 )
                 validation_metrics.update(workspace_metrics)
+            if workspace_kv_diagnostic_rows is not None:
+                validation_metrics.update(_evaluate_workspace_kv_dependency(
+                    model, workspace_kv_diagnostic_rows, collator, tokenizer, device
+                ))
             validation_loss = validation_metrics["text_loss"]
             retention_drop = (max(0.0, (validation_loss - prior_validation) / max(prior_validation, 1e-8))
                               if prior_validation is not None else 0.0)
@@ -937,6 +1058,20 @@ def main():
                                  "pending_retention_drop": pending_retention_drop,
                                  "pending_lesson_event": pending_lesson_event})
     print(f"training complete at step {trainer.step_index}; checkpoint={checkpoint_path}", flush=True)
+    if workspace_kv_test_path is not None and config.loss_weights.workspace_kv > 0:
+        test_stream = _batches(
+            [workspace_kv_test_path], args.batch_size, config.seed + 20_261, split="test"
+        )
+        test_rows = [test_stream.next_batch() for _ in range(args.evaluation_batches)]
+        test_metrics = _evaluate_workspace_kv_dependency(
+            model, test_rows, collator, tokenizer, device
+        )
+        test_metrics["step"] = trainer.step_index
+        test_metrics["examples"] = sum(len(rows) for rows in test_rows)
+        test_path = args.output_dir / "workspace_kv_test_metrics.json"
+        test_path.write_text(json.dumps(test_metrics, indent=2) + "\n", encoding="utf-8")
+        print(f"workspace key/value held-out test={json.dumps(test_metrics, sort_keys=True)}",
+              flush=True)
 
 
 if __name__ == "__main__":

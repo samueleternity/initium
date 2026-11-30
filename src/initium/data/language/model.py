@@ -55,6 +55,12 @@ class LanguageWorldModel(nn.Module):
             workspace_readback_prediction_lambda=(
                 architecture.workspace_readback_prediction_lambda
             ),
+            workspace_retrieval_lambda=architecture.workspace_retrieval_lambda,
+            workspace_retrieval_min_lag=architecture.workspace_retrieval_min_lag,
+            workspace_retrieval_max_lag=architecture.workspace_retrieval_max_lag,
+            workspace_retrieval_queries=architecture.workspace_retrieval_queries,
+            workspace_retrieval_negatives=architecture.workspace_retrieval_negatives,
+            workspace_retrieval_temperature=architecture.workspace_retrieval_temperature,
             modulation_enabled=architecture.modulation,
             modulation_targets=architecture.modulation_targets,
             modulation_blocks=architecture.modulation_blocks,

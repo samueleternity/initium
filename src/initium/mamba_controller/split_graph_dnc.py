@@ -323,6 +323,12 @@ class SplitGraphDNC(nn.Module):
         workspace_key_dim: int = 64,
         workspace_scan_chunk: int = 32,
         workspace_readback_prediction_lambda: float = 0.0,
+        workspace_retrieval_lambda: float = 0.0,
+        workspace_retrieval_min_lag: int = 8,
+        workspace_retrieval_max_lag: int = 128,
+        workspace_retrieval_queries: int = 8,
+        workspace_retrieval_negatives: int = 31,
+        workspace_retrieval_temperature: float = 0.1,
         workspace_parallel_moe_feed: bool = False,
         modulation_route_code: bool = False,
         modulation_enabled: bool = False,
@@ -963,6 +969,12 @@ class SplitGraphDNC(nn.Module):
                 workspace_scan_chunk,
                 moe_feed=workspace_parallel_moe_feed,
                 readback_prediction_lambda=workspace_readback_prediction_lambda,
+                retrieval_lambda=workspace_retrieval_lambda,
+                retrieval_min_lag=workspace_retrieval_min_lag,
+                retrieval_max_lag=workspace_retrieval_max_lag,
+                retrieval_queries=workspace_retrieval_queries,
+                retrieval_negatives=workspace_retrieval_negatives,
+                retrieval_temperature=workspace_retrieval_temperature,
             )
             torch.random.set_rng_state(_pw_rng)
             if modulation_enabled:

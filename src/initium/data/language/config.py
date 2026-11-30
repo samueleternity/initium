@@ -43,6 +43,12 @@ class ArchitectureConfig:
     workspace_key_dim: int = 64
     workspace_scan_chunk: int = 32
     workspace_readback_prediction_lambda: float = 0.0
+    workspace_retrieval_lambda: float = 0.0
+    workspace_retrieval_min_lag: int = 8
+    workspace_retrieval_max_lag: int = 128
+    workspace_retrieval_queries: int = 8
+    workspace_retrieval_negatives: int = 31
+    workspace_retrieval_temperature: float = 0.1
     modulation: bool = True
     modulation_targets: tuple[str, ...] = ("dt",)
     modulation_blocks: tuple[int, ...] = (3,)
@@ -89,6 +95,14 @@ class ArchitectureConfig:
         if (not math.isfinite(self.workspace_readback_prediction_lambda)
                 or self.workspace_readback_prediction_lambda < 0):
             raise ValueError("workspace readback prediction weight must be finite and nonnegative")
+        if (not math.isfinite(self.workspace_retrieval_lambda)
+                or self.workspace_retrieval_lambda < 0
+                or min(self.workspace_retrieval_min_lag, self.workspace_retrieval_queries,
+                       self.workspace_retrieval_negatives) < 1
+                or self.workspace_retrieval_max_lag <= self.workspace_retrieval_min_lag
+                or not math.isfinite(self.workspace_retrieval_temperature)
+                or self.workspace_retrieval_temperature <= 0):
+            raise ValueError("invalid workspace retrieval objective settings")
         if self.memory_type != "none":
             raise ValueError("the selected parallel dense workspace requires memory_type='none'")
         if not self.workspace_token_id_input:

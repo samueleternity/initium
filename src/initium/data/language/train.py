@@ -58,7 +58,7 @@ def _parse_args():
                         help="write per-step diagnostic records to diagnostics.jsonl")
     parser.add_argument("--workspace-dependency-diagnostics",
                         action=argparse.BooleanOptionalAction, default=True,
-                        help="compare validation text loss with workspace bypass/shuffled readback")
+                        help="compare validation bypass/shuffle loss and aggregate fixed-batch workspace usage diagnostics")
     parser.add_argument("--modulation-pathway-diagnostics",
                         action=argparse.BooleanOptionalAction, default=True,
                         help="evaluate each active modulation target bypassed individually and all together")
@@ -92,6 +92,15 @@ def _parse_args():
     parser.add_argument("--workspace-scan-chunk", type=int)
     parser.add_argument("--workspace-readback-prediction-lambda", type=float,
                         help="weight causal next-step prediction from workspace readback; 0 disables it")
+    parser.add_argument("--workspace-retrieval-lambda", type=float,
+                        help="weight lag-conditioned contrastive recall from workspace readback; 0 disables it")
+    parser.add_argument("--workspace-retrieval-min-lag", type=int)
+    parser.add_argument("--workspace-retrieval-max-lag", type=int)
+    parser.add_argument("--workspace-retrieval-queries", type=int,
+                        help="number of anchor positions sampled per sequence and optimizer step")
+    parser.add_argument("--workspace-retrieval-negatives", type=int,
+                        help="number of prior hidden-state negatives per retrieval query")
+    parser.add_argument("--workspace-retrieval-temperature", type=float)
 
     parser.add_argument("--modulation", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mod-targets", nargs="+", choices=("dt", "a", "B", "C", "D"))
@@ -182,6 +191,12 @@ def _apply_cli_overrides(config, args):
         "workspace_key_dim": "workspace_key_dim",
         "workspace_scan_chunk": "workspace_scan_chunk",
         "workspace_readback_prediction_lambda": "workspace_readback_prediction_lambda",
+        "workspace_retrieval_lambda": "workspace_retrieval_lambda",
+        "workspace_retrieval_min_lag": "workspace_retrieval_min_lag",
+        "workspace_retrieval_max_lag": "workspace_retrieval_max_lag",
+        "workspace_retrieval_queries": "workspace_retrieval_queries",
+        "workspace_retrieval_negatives": "workspace_retrieval_negatives",
+        "workspace_retrieval_temperature": "workspace_retrieval_temperature",
         "modulation": "modulation",
         "mod_source": "modulation_source",
         "mod_rank": "modulation_rank",
@@ -379,7 +394,9 @@ def _evaluate_objectives(model, streams, collator, tokenizer, device, batches: i
     return metrics
 
 
-def _evaluate_workspace_dependency(model, stream, collator, device, batches: int):
+def _evaluate_workspace_dependency(
+    model, stream, collator, device, batches: int, fixed_rows=None
+):
     """Measure text-loss change when parallel-workspace readback is removed/shuffled."""
     backbone = model.backbone
     if backbone.parallel_workspace is None:
@@ -387,11 +404,12 @@ def _evaluate_workspace_dependency(model, stream, collator, device, batches: int
     stream_state = stream.state_dict()
     cpu_rng_state = torch.get_rng_state()
     cuda_rng_state = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
-    rows_by_batch = [stream.next_batch() for _ in range(batches)]
+    rows_by_batch = fixed_rows or [stream.next_batch() for _ in range(batches)]
     old_bypass = backbone.workspace_eval_bypass
     old_shuffle = backbone.workspace_eval_shuffle_readback
     was_training = model.training
     values = {}
+    full_workspace_diagnostics = []
     try:
         model.eval()
         for label, bypass, shuffle in (
@@ -407,6 +425,10 @@ def _evaluate_workspace_dependency(model, stream, collator, device, batches: int
                     losses.append(float(causal_lm_loss(
                         output.logits, batch["labels"].to(device)
                     )))
+                    if label == "full":
+                        full_workspace_diagnostics.append(
+                            _module_diagnostics(getattr(backbone.parallel_workspace, "last_diag", {}))
+                        )
             values[f"workspace_{label}_text_loss"] = sum(losses) / max(len(losses), 1)
     finally:
         backbone.workspace_eval_bypass = old_bypass
@@ -423,10 +445,17 @@ def _evaluate_workspace_dependency(model, stream, collator, device, batches: int
     values["workspace_shuffle_dependency_drop"] = (
         values["workspace_shuffle_loss_delta"] / max(abs(full), 1e-8)
     )
+    diagnostic_names = set().union(*(row.keys() for row in full_workspace_diagnostics))
+    for name in diagnostic_names:
+        observed = [row[name] for row in full_workspace_diagnostics if name in row]
+        if observed:
+            values[f"workspace_{name}"] = sum(observed) / len(observed)
     return values
 
 
-def _evaluate_modulation_pathways(model, stream, collator, device, batches: int):
+def _evaluate_modulation_pathways(
+    model, stream, collator, device, batches: int, fixed_rows=None
+):
     """Compare full modulation against one-target and all-target bypasses.
 
     Every condition uses identical validation windows. Runtime bypass controls
@@ -440,7 +469,7 @@ def _evaluate_modulation_pathways(model, stream, collator, device, batches: int)
     stream_state = stream.state_dict()
     cpu_rng_state = torch.get_rng_state()
     cuda_rng_state = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
-    rows_by_batch = [stream.next_batch() for _ in range(batches)]
+    rows_by_batch = fixed_rows or [stream.next_batch() for _ in range(batches)]
     old_mode = backbone.eval_modulation_mode
     old_bypass_targets = set(backbone.eval_modulation_bypass_targets)
     was_training = model.training
@@ -728,6 +757,16 @@ def main():
                 validation_paths[name], args.batch_size, config.seed + 909 + i * 41,
                 saved_data_state.get(f"validation_{name}"), split="validation",
             )
+    workspace_diagnostic_rows = None
+    if "text" in validation_streams and (
+        args.workspace_dependency_diagnostics or args.modulation_pathway_diagnostics
+    ):
+        text_validation_stream = validation_streams["text"]
+        validation_state = text_validation_stream.state_dict()
+        workspace_diagnostic_rows = [
+            text_validation_stream.next_batch() for _ in range(args.evaluation_batches)
+        ]
+        text_validation_stream.load_state_dict(validation_state)
     sampler_rng = random.Random(config.seed + trainer.step_index)
     if saved_sampler_state is not None:
         sampler_rng.setstate(saved_sampler_state)
@@ -845,7 +884,8 @@ def main():
                                                       tokenizer, device, args.evaluation_batches)
             if args.workspace_dependency_diagnostics and "text" in validation_streams:
                 workspace_metrics = _evaluate_workspace_dependency(
-                    model, validation_streams["text"], collator, device, args.evaluation_batches,
+                    model, validation_streams["text"], collator, device,
+                    args.evaluation_batches, fixed_rows=workspace_diagnostic_rows,
                 )
                 validation_metrics.update(workspace_metrics)
             validation_loss = validation_metrics["text_loss"]
@@ -858,7 +898,7 @@ def main():
                 if args.modulation_pathway_diagnostics:
                     validation_metrics.update(_evaluate_modulation_pathways(
                         model, validation_streams["text"], collator, device,
-                        args.evaluation_batches,
+                        args.evaluation_batches, fixed_rows=workspace_diagnostic_rows,
                     ))
                 print(f"step={result.step} validation={json.dumps(validation_metrics, sort_keys=True)} "
                       f"retention_drop={retention_drop:.5f}", flush=True)

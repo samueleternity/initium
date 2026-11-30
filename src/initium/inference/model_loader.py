@@ -230,6 +230,15 @@ def _build_split_graph(c: _Cfg, input_dim, hidden, nr_cells, cell_size, read_hea
         workspace_block_index=c.get("workspace_block_index", 1),
         workspace_key_dim=c.get("workspace_key_dim", 64),
         workspace_scan_chunk=c.get("workspace_scan_chunk", 32),
+        workspace_readback_prediction_lambda=c.get(
+            "workspace_readback_prediction_lambda", 0.0
+        ),
+        workspace_retrieval_lambda=c.get("workspace_retrieval_lambda", 0.0),
+        workspace_retrieval_min_lag=c.get("workspace_retrieval_min_lag", 8),
+        workspace_retrieval_max_lag=c.get("workspace_retrieval_max_lag", 128),
+        workspace_retrieval_queries=c.get("workspace_retrieval_queries", 8),
+        workspace_retrieval_negatives=c.get("workspace_retrieval_negatives", 31),
+        workspace_retrieval_temperature=c.get("workspace_retrieval_temperature", 0.1),
         workspace_parallel_moe_feed=c.get("workspace_parallel_moe_feed", False),
         modulation_route_code=c.get("modulation_route_code", False),
         modulation_enabled=c.get("modulation_enabled", False),

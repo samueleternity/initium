@@ -322,6 +322,7 @@ class SplitGraphDNC(nn.Module):
         workspace_block_index: int = 1,
         workspace_key_dim: int = 64,
         workspace_scan_chunk: int = 32,
+        workspace_readback_prediction_lambda: float = 0.0,
         workspace_parallel_moe_feed: bool = False,
         modulation_route_code: bool = False,
         modulation_enabled: bool = False,
@@ -333,6 +334,8 @@ class SplitGraphDNC(nn.Module):
         modulation_lambda: float = 0.0,
         modulation_temporal_lambda: float = 0.0,
         modulation_meta_responsiveness: bool = False,
+        modulation_responsiveness_max_log_gain: float = 0.5,
+        modulation_responsiveness_lambda: float = 0.0,
         activation_checkpointing: bool = False,
         sgr_write_salience_enabled: bool = False,
         sgr_workspace_salience_enabled: bool = False,
@@ -959,6 +962,7 @@ class SplitGraphDNC(nn.Module):
                 workspace_key_dim,
                 workspace_scan_chunk,
                 moe_feed=workspace_parallel_moe_feed,
+                readback_prediction_lambda=workspace_readback_prediction_lambda,
             )
             torch.random.set_rng_state(_pw_rng)
             if modulation_enabled:
@@ -986,6 +990,8 @@ class SplitGraphDNC(nn.Module):
                     temporal_lam=modulation_temporal_lambda,
                     route_dim=(moe_num_experts if modulation_route_code else 0),
                     meta_responsiveness=modulation_meta_responsiveness,
+                    responsiveness_max_log_gain=modulation_responsiveness_max_log_gain,
+                    responsiveness_lambda=modulation_responsiveness_lambda,
                 )
                 torch.random.set_rng_state(_mod_rng)
         if workspace_adaptive_enabled or workspace_adaptive_v2_enabled:

@@ -90,6 +90,8 @@ def _parse_args():
     parser.add_argument("--workspace-num-slots", type=int)
     parser.add_argument("--workspace-key-dim", type=int)
     parser.add_argument("--workspace-scan-chunk", type=int)
+    parser.add_argument("--workspace-readback-prediction-lambda", type=float,
+                        help="weight causal next-step prediction from workspace readback; 0 disables it")
 
     parser.add_argument("--modulation", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mod-targets", nargs="+", choices=("dt", "a", "B", "C", "D"))
@@ -105,18 +107,30 @@ def _parse_args():
     parser.add_argument("--mod-lambda", type=float)
     parser.add_argument("--mod-temporal-lambda", type=float)
     parser.add_argument("--mod-lr-scale", type=float)
+    parser.add_argument("--mod-responsiveness-max-log-gain", type=float,
+                        help="maximum absolute log gain for learned modulation responsiveness")
+    parser.add_argument("--mod-responsiveness-lambda", type=float,
+                        help="L2 penalty on the learned log responsiveness gain")
     parser.add_argument("--mod-alpha-warmup-steps", type=int)
 
     parser.add_argument("--neuromod", choices=("off", "lr", "plasticity", "gate", "responsiveness",
                                                  "consolidation", "random"))
-    parser.add_argument("--neuromod-combine", nargs="+", choices=("lr", "plasticity", "gate",
-                                                                    "responsiveness", "consolidation"))
-    parser.add_argument("--no-neuromod-combine", action="store_true")
+    parser.add_argument(
+        "--neuromod-combine", nargs="+",
+        choices=("lr", "plasticity", "gate", "responsiveness", "consolidation"),
+        help="select arms; use responsiveness alone to keep forward modulation while disabling LR control",
+    )
+    parser.add_argument(
+        "--no-neuromod-combine", action="store_true",
+        help="disable all configured neuromodulation arms, including update gating and retention control",
+    )
     parser.add_argument("--neuromod-groups", nargs="+", choices=("backbone", "moe", "workspace",
                                                                    "modulation", "task_head"))
     parser.add_argument("--neuromod-range", type=float)
     parser.add_argument("--neuromod-every", type=int)
     parser.add_argument("--neuromod-slew", type=float)
+    parser.add_argument("--neuromod-clip-rate-threshold", type=float,
+                        help="clipped-step EMA above which LR control treats training as unstable")
     parser.add_argument("--neuromod-seed", type=int)
     parser.add_argument("--neuromod-gate-kappa", type=float)
     parser.add_argument("--neuromod-consolidation-lambda", type=float)
@@ -167,18 +181,22 @@ def _apply_cli_overrides(config, args):
         "workspace_num_slots": "workspace_num_slots",
         "workspace_key_dim": "workspace_key_dim",
         "workspace_scan_chunk": "workspace_scan_chunk",
+        "workspace_readback_prediction_lambda": "workspace_readback_prediction_lambda",
         "modulation": "modulation",
         "mod_source": "modulation_source",
         "mod_rank": "modulation_rank",
         "mod_lambda": "modulation_lambda",
         "mod_temporal_lambda": "modulation_temporal_lambda",
         "mod_lr_scale": "modulation_lr_scale",
+        "mod_responsiveness_max_log_gain": "modulation_responsiveness_max_log_gain",
+        "mod_responsiveness_lambda": "modulation_responsiveness_lambda",
         "mod_alpha_warmup_steps": "modulation_alpha_warmup_steps",
         "neuromod": "neuromod",
         "neuromod_groups": "neuromod_groups",
         "neuromod_range": "neuromod_range",
         "neuromod_every": "neuromod_every",
         "neuromod_slew": "neuromod_slew",
+        "neuromod_clip_rate_threshold": "neuromod_clip_rate_threshold",
         "neuromod_seed": "neuromod_seed",
         "neuromod_gate_kappa": "neuromod_gate_kappa",
         "neuromod_consolidation_lambda": "neuromod_consolidation_lambda",
@@ -196,8 +214,20 @@ def _apply_cli_overrides(config, args):
         raise SystemExit("use either --neuromod-combine or --no-neuromod-combine")
     if args.neuromod_combine is not None:
         arch_values["neuromod_combine"] = tuple(args.neuromod_combine)
+        selected_arms = set(args.neuromod_combine)
+        if args.neuromod not in (None, "off"):
+            selected_arms.add(args.neuromod)
+        if "plasticity" not in selected_arms:
+            arch_values["neuromod_retention_control"] = False
+        if "gate" not in selected_arms:
+            arch_values["neuromod_loss_outlier_gating"] = False
     elif args.no_neuromod_combine:
         arch_values["neuromod_combine"] = ()
+        if args.neuromod not in (None, "off"):
+            raise SystemExit("--no-neuromod-combine cannot be paired with an active --neuromod mode")
+        arch_values["neuromod"] = "off"
+        arch_values["neuromod_retention_control"] = False
+        arch_values["neuromod_loss_outlier_gating"] = False
     target_set = set(args.mod_targets if args.mod_targets is not None
                      else config.architecture.modulation_targets)
     target_controls = {
@@ -595,7 +625,9 @@ def main():
     nm_groups = list(architecture.neuromod_groups)
     neuromodulator = Neuromodulator(
         groups=nm_groups, r=architecture.neuromod_range, update_every=architecture.neuromod_every,
-        slew=architecture.neuromod_slew, mode=nm_mode,
+        slew=architecture.neuromod_slew,
+        clipped_rate_threshold=architecture.neuromod_clip_rate_threshold,
+        mode=nm_mode,
         seed=config.seed if architecture.neuromod_seed == 0 else architecture.neuromod_seed,
     )
     trainer = InterleavedTrainer(
@@ -603,7 +635,9 @@ def main():
         neuromodulator=neuromodulator, base_lr=args.learning_rate,
         min_lr=args.minimum_learning_rate, total_steps=architecture.total_steps,
         warmup_steps=args.warmup_steps,
-        loss_outlier_gating=architecture.neuromod_loss_outlier_gating,
+        loss_outlier_gating=(
+            architecture.neuromod_loss_outlier_gating and "gate" in nm_arms
+        ),
         gate_kappa=architecture.neuromod_gate_kappa,
         consolidation_lambda=architecture.neuromod_consolidation_lambda,
         consolidation_enabled="consolidation" in nm_arms,
@@ -766,6 +800,7 @@ def main():
                     + f"/{nm_state.get('loss_slow') or 0:.4g}"
                     + f" grad_ema:{nm_state.get('gn_ema') or 0:.4g}"
                     + f" clipped_ema:{nm_state.get('clipped_ema') or 0:.3f}"
+                    + f" clip_rate_limit:{nm_state.get('clipped_rate_threshold', 0.95):.3f}"
                 )
             if runtime_diag["gradient_group_norms"]:
                 diag_parts.append(

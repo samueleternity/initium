@@ -938,6 +938,8 @@ def load_frozen_workspace_warm_start(
         "modulation_alphas",
         "modulation_lambda",
         "modulation_temporal_lambda",
+        "modulation_responsiveness_max_log_gain",
+        "modulation_responsiveness_lambda",
         "modulation_alpha_warmup_steps",
         "modulation_meta_responsiveness",
         "bf16",  # training precision; state-dict-compatible
@@ -946,6 +948,7 @@ def load_frozen_workspace_warm_start(
         "neuromod_range",
         "neuromod_every",
         "neuromod_slew",
+        "neuromod_clip_rate_threshold",
         "neuromod_groups",
         "neuromod_seed",
         "neuromod_consolidation_lambda",
@@ -1379,6 +1382,8 @@ def run(
     modulation_alphas: dict | None = None,
     modulation_lambda: float = 0.0,
     modulation_temporal_lambda: float = 0.0,
+    modulation_responsiveness_max_log_gain: float = 0.5,
+    modulation_responsiveness_lambda: float = 0.0,
     modulation_lr_scale: float = 1.0,
     workspace_probe_loss_weight: float = 0.0,
     workspace_lr_scale: float = 1.0,
@@ -1390,6 +1395,7 @@ def run(
     neuromod_range: float = 2.0,
     neuromod_every: int = 50,
     neuromod_slew: float = 0.05,
+    neuromod_clip_rate_threshold: float = 0.95,
     neuromod_groups: tuple[str, ...] = ("backbone", "moe", "workspace", "modulation", "task_head"),
     neuromod_seed: int = 0,
     neuromod_consolidation_lambda: float = 0.1,
@@ -4353,6 +4359,10 @@ def run(
             modulation_alphas=modulation_alphas,
             modulation_lambda=modulation_lambda,
             modulation_temporal_lambda=modulation_temporal_lambda,
+            modulation_responsiveness_max_log_gain=(
+                modulation_responsiveness_max_log_gain
+            ),
+            modulation_responsiveness_lambda=modulation_responsiveness_lambda,
             modulation_meta_responsiveness=nm_responsiveness_enabled,
             workspace_entity_keyed_writes=workspace_entity_keyed_writes,
             workspace_semantic_entity_addressing=workspace_semantic_entity_addressing,
@@ -4788,6 +4798,8 @@ def run(
         "modulation_alphas": dict(modulation_alphas or {}),
         "modulation_lambda": modulation_lambda,
         "modulation_temporal_lambda": modulation_temporal_lambda,
+        "modulation_responsiveness_max_log_gain": modulation_responsiveness_max_log_gain,
+        "modulation_responsiveness_lambda": modulation_responsiveness_lambda,
         "modulation_meta_responsiveness": nm_responsiveness_enabled,
         "modulation_alpha_warmup_steps": modulation_alpha_warmup_steps,
         "workspace_adaptive_v3_enabled": workspace_adaptive_v3_enabled,
@@ -4856,6 +4868,7 @@ def run(
             "neuromod_range": float(neuromod_range),
             "neuromod_every": int(neuromod_every),
             "neuromod_slew": float(neuromod_slew),
+            "neuromod_clip_rate_threshold": float(neuromod_clip_rate_threshold),
             "neuromod_groups": tuple(neuromod_groups),
             "neuromod_seed": int(neuromod_seed),
             "neuromod_consolidation_lambda": float(neuromod_consolidation_lambda),
@@ -5481,6 +5494,7 @@ def run(
         r=neuromod_range,
         update_every=neuromod_every,
         slew=neuromod_slew,
+        clipped_rate_threshold=neuromod_clip_rate_threshold,
         mode=nm_controller_mode,
         seed=seed if neuromod_seed == 0 else neuromod_seed,
     )
@@ -10295,6 +10309,8 @@ if __name__ == "__main__":
     parser.add_argument("--neuromod-range", type=float, default=2.0)
     parser.add_argument("--neuromod-every", type=int, default=50)
     parser.add_argument("--neuromod-slew", type=float, default=0.05)
+    parser.add_argument("--neuromod-clip-rate-threshold", type=float, default=0.95,
+                        help="clipped-step EMA above which LR control treats training as unstable")
     parser.add_argument(
         "--neuromod-groups",
         nargs="+",
@@ -10614,6 +10630,8 @@ if __name__ == "__main__":
     parser.add_argument("--mod-alpha-D", type=float, default=0.3)
     parser.add_argument("--mod-lambda", type=float, default=0.0)
     parser.add_argument("--mod-temporal-lambda", type=float, default=0.0)
+    parser.add_argument("--mod-responsiveness-max-log-gain", type=float, default=0.5)
+    parser.add_argument("--mod-responsiveness-lambda", type=float, default=0.0)
     parser.add_argument("--mod-lr-scale", type=float, default=1.0)
     parser.add_argument("--workspace-probe-loss-weight", type=float, default=0.0)
     parser.add_argument("--workspace-lr-scale", type=float, default=1.0)
@@ -11861,6 +11879,12 @@ if __name__ == "__main__":
         parser.error("--neuromod-every must be positive")
     if args.neuromod_slew < 0.0:
         parser.error("--neuromod-slew must be non-negative")
+    if not 0.0 <= args.neuromod_clip_rate_threshold <= 1.0:
+        parser.error("--neuromod-clip-rate-threshold must be in [0, 1]")
+    if args.mod_responsiveness_max_log_gain <= 0.0:
+        parser.error("--mod-responsiveness-max-log-gain must be positive")
+    if args.mod_responsiveness_lambda < 0.0:
+        parser.error("--mod-responsiveness-lambda must be nonnegative")
     if args.neuromod_consolidation_lambda < 0.0:
         parser.error("--neuromod-consolidation-lambda must be non-negative")
     if args.neuromod_gate_kappa <= 0.0:
@@ -13280,6 +13304,10 @@ if __name__ == "__main__":
             },
             modulation_lambda=args.mod_lambda,
             modulation_temporal_lambda=args.mod_temporal_lambda,
+            modulation_responsiveness_max_log_gain=(
+                args.mod_responsiveness_max_log_gain
+            ),
+            modulation_responsiveness_lambda=args.mod_responsiveness_lambda,
             modulation_lr_scale=args.mod_lr_scale,
             workspace_probe_loss_weight=args.workspace_probe_loss_weight,
             workspace_lr_scale=args.workspace_lr_scale,
@@ -13287,6 +13315,7 @@ if __name__ == "__main__":
             neuromod_range=args.neuromod_range,
             neuromod_every=args.neuromod_every,
             neuromod_slew=args.neuromod_slew,
+            neuromod_clip_rate_threshold=args.neuromod_clip_rate_threshold,
             neuromod_groups=tuple(args.neuromod_groups),
             neuromod_seed=args.neuromod_seed,
             neuromod_consolidation_lambda=args.neuromod_consolidation_lambda,

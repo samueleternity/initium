@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -45,10 +47,13 @@ class ParallelWorkspace(nn.Module):
         key_dim: int = 64,
         chunk: int = 32,
         moe_feed: bool = False,
+        readback_prediction_lambda: float = 0.0,
     ):
         super().__init__()
         if min(d_model, num_slots, key_dim, chunk) < 1:
             raise ValueError("parallel workspace dimensions must be positive")
+        if not math.isfinite(readback_prediction_lambda) or readback_prediction_lambda < 0:
+            raise ValueError("readback prediction loss weight must be finite and nonnegative")
         self.d_model, self.num_slots, self.key_dim, self.chunk = d_model, num_slots, key_dim, chunk
         self.scale = key_dim**-0.5
         # This mask is invariant across batches and steps. A non-persistent
@@ -71,6 +76,12 @@ class ParallelWorkspace(nn.Module):
         nn.init.zeros_(self.Wo.weight)
         nn.init.zeros_(self.Wo.bias)
         self.moe_feed = bool(moe_feed)
+        self.readback_prediction_lambda = float(readback_prediction_lambda)
+        self.readback_predictor = (
+            nn.Linear(d_model, d_model, bias=False)
+            if self.readback_prediction_lambda > 0 else None
+        )
+        self._aux_loss: torch.Tensor | None = None
         if self.moe_feed:
             self.moe_norm = nn.LayerNorm(d_model)
             self.Wm = nn.Linear(d_model, d_model, bias=False)
@@ -132,16 +143,90 @@ class ParallelWorkspace(nn.Module):
             ).softmax(-1)
             r = torch.einsum("bts,btsd->btd", alpha, cr)
             delta = torch.sigmoid(self.read_gate) * self.Wo(r)
-            self.last_diag = {
-                "delta_rms": delta.detach().square().mean().sqrt(),
-                "Wo_rms": self.Wo.weight.detach().square().mean().sqrt(),
-                "read_gate": torch.sigmoid(self.read_gate.detach()),
-                **(
-                    {"Wm_rms": self.Wm.weight.detach().square().mean().sqrt()}
-                    if self.moe_feed
-                    else {}
-                ),
-            }
+            readback_prediction_loss = None
+            if self.training and self.readback_predictor is not None:
+                if h.shape[1] > 1:
+                    prediction = F.layer_norm(
+                        self.readback_predictor(r[:, :-1]), (self.d_model,)
+                    )
+                    target = F.layer_norm(h[:, 1:].detach(), (self.d_model,))
+                    pair_mask = (
+                        torch.ones(h.shape[:2], device=h.device, dtype=torch.float32)
+                        if valid_mask is None
+                        else valid_mask.to(device=h.device, dtype=torch.float32)
+                    )
+                    pair_mask = pair_mask[:, :-1] * pair_mask[:, 1:]
+                    per_position = (prediction - target).square().mean(-1)
+                    readback_prediction_loss = (
+                        (per_position * pair_mask).sum() / pair_mask.sum().clamp_min(1.0)
+                    )
+                else:
+                    readback_prediction_loss = r.sum() * 0.0
+                self._aux_loss = self.readback_prediction_lambda * readback_prediction_loss
+            else:
+                self._aux_loss = None
+            with torch.no_grad():
+                mask = (
+                    torch.ones(h.shape[:2], device=h.device, dtype=torch.float32)
+                    if valid_mask is None else valid_mask.to(device=h.device, dtype=torch.float32)
+                )
+                denom = mask.sum().clamp_min(1.0)
+
+                def masked_mean(value):
+                    return (value.float() * mask).sum() / denom
+
+                def masked_rms(value):
+                    expanded = mask.unsqueeze(-1)
+                    return ((value.detach().float().square() * expanded).sum()
+                            / (denom * value.shape[-1])).sqrt()
+
+                def normalized_entropy(probability):
+                    entropy = -(probability.float() * probability.float().clamp_min(1e-8).log()).sum(-1)
+                    return entropy / max(math.log(max(self.num_slots, 2)), 1e-8)
+
+                write_usage = (w.detach().float() * mask.unsqueeze(-1)).sum((0, 1))
+                write_usage = write_usage / write_usage.sum().clamp_min(1e-8)
+                read_usage = (alpha.detach().float() * mask.unsqueeze(-1)).sum((0, 1))
+                read_usage = read_usage / read_usage.sum().clamp_min(1e-8)
+                hard_usage = torch.nn.functional.one_hot(
+                    w.detach().argmax(-1), self.num_slots
+                ).float()
+                hard_usage = (hard_usage * mask.unsqueeze(-1)).sum((0, 1)) / denom
+                average_write = (u.detach().float() * mask.unsqueeze(-1)).sum((0, 1)) / denom
+                self.last_diag = {
+                    "delta_rms": masked_rms(delta),
+                    "delta_to_hidden_rms": (
+                        masked_rms(delta) / masked_rms(h).clamp_min(1e-8)
+                    ),
+                    "Wo_rms": self.Wo.weight.detach().square().mean().sqrt(),
+                    "read_gate": torch.sigmoid(self.read_gate.detach()),
+                    "write_token_entropy": masked_mean(normalized_entropy(w.detach())),
+                    "write_usage_entropy": normalized_entropy(write_usage.unsqueeze(0)).mean(),
+                    "write_hard_slot_use_entropy": normalized_entropy(
+                        (hard_usage / hard_usage.sum().clamp_min(1e-8)).unsqueeze(0)
+                    ).mean(),
+                    "write_active_slot_fraction": (hard_usage > 0).float().mean(),
+                    "write_mass_active_slot_fraction": (
+                        average_write > average_write.sum().clamp_min(1e-8)
+                        / self.num_slots * 0.05
+                    ).float().mean(),
+                    "write_gate_mean": masked_mean(u.detach().sum(-1)),
+                    "read_token_entropy": masked_mean(normalized_entropy(alpha.detach())),
+                    "read_usage_entropy": normalized_entropy(read_usage.unsqueeze(0)).mean(),
+                    "read_active_slot_fraction": (
+                        read_usage > read_usage.sum().clamp_min(1e-8)
+                        / self.num_slots * 0.05
+                    ).float().mean(),
+                    **(
+                        {"Wm_rms": self.Wm.weight.detach().square().mean().sqrt()}
+                        if self.moe_feed
+                        else {}
+                    ),
+                    **(
+                        {"readback_prediction_loss": readback_prediction_loss.detach()}
+                        if readback_prediction_loss is not None else {}
+                    ),
+                }
         aux = {"readout": r}
         if torch.is_grad_enabled():
             si = w.argmax(-1)
@@ -149,3 +234,7 @@ class ParallelWorkspace(nn.Module):
                 2, si[..., None, None].expand(-1, -1, 1, c.shape[-1])
             ).squeeze(2)
         return delta, new_state, aux
+
+    def pop_aux_loss(self) -> torch.Tensor | None:
+        loss, self._aux_loss = self._aux_loss, None
+        return loss

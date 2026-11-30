@@ -240,6 +240,10 @@ def _build_split_graph(c: _Cfg, input_dim, hidden, nr_cells, cell_size, read_hea
         modulation_alphas=c.get("modulation_alphas", None),
         modulation_lambda=c.get("modulation_lambda", 0.0),
         modulation_temporal_lambda=c.get("modulation_temporal_lambda", 0.0),
+        modulation_responsiveness_max_log_gain=c.get(
+            "modulation_responsiveness_max_log_gain", 0.5
+        ),
+        modulation_responsiveness_lambda=c.get("modulation_responsiveness_lambda", 0.0),
         modulation_meta_responsiveness=c.get("modulation_meta_responsiveness", False),
         workspace_slot_readout=c.get("workspace_slot_readout", False),
         workspace_semantic_entity_count=c.get("workspace_semantic_entity_count", 64),

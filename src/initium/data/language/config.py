@@ -42,6 +42,7 @@ class ArchitectureConfig:
     workspace_num_slots: int = 128
     workspace_key_dim: int = 64
     workspace_scan_chunk: int = 32
+    workspace_readback_prediction_lambda: float = 0.0
     modulation: bool = True
     modulation_targets: tuple[str, ...] = ("dt",)
     modulation_blocks: tuple[int, ...] = (3,)
@@ -53,6 +54,8 @@ class ArchitectureConfig:
     modulation_lambda: float = 0.0
     modulation_temporal_lambda: float = 0.0
     modulation_lr_scale: float = 1.0
+    modulation_responsiveness_max_log_gain: float = 0.5
+    modulation_responsiveness_lambda: float = 0.0
     modulation_alpha_warmup_steps: int = 3000
     neuromod_combine: tuple[str, ...] = (
         "plasticity", "gate", "consolidation", "responsiveness"
@@ -65,6 +68,7 @@ class ArchitectureConfig:
     neuromod_range: float = 2.0
     neuromod_every: int = 50
     neuromod_slew: float = 0.05
+    neuromod_clip_rate_threshold: float = 0.95
     neuromod_seed: int = 0
     neuromod_gate_kappa: float = 2.0
     fp32: bool = True
@@ -82,6 +86,9 @@ class ArchitectureConfig:
             raise ValueError("parallel workspace requires blocks after workspace_block_index")
         if min(self.workspace_num_slots, self.workspace_key_dim, self.workspace_scan_chunk) < 1:
             raise ValueError("workspace dimensions and scan chunk must be positive")
+        if (not math.isfinite(self.workspace_readback_prediction_lambda)
+                or self.workspace_readback_prediction_lambda < 0):
+            raise ValueError("workspace readback prediction weight must be finite and nonnegative")
         if self.memory_type != "none":
             raise ValueError("the selected parallel dense workspace requires memory_type='none'")
         if not self.workspace_token_id_input:
@@ -98,6 +105,9 @@ class ArchitectureConfig:
         if (not math.isfinite(self.neuromod_range) or self.neuromod_range < 1
                 or not math.isfinite(self.neuromod_slew) or self.neuromod_slew < 0):
             raise ValueError("neuromodulator range must be >=1 and slew nonnegative")
+        if (not math.isfinite(self.neuromod_clip_rate_threshold)
+                or not 0.0 <= self.neuromod_clip_rate_threshold <= 1.0):
+            raise ValueError("neuromodulator clipped-rate threshold must be in [0, 1]")
         if self.neuromod_consolidation_lambda < 0:
             raise ValueError("consolidation lambda must be nonnegative")
         valid_arms = {"lr", "plasticity", "gate", "consolidation", "responsiveness", "random"}
@@ -131,6 +141,11 @@ class ArchitectureConfig:
         if (not math.isfinite(self.neuromod_gate_kappa) or self.neuromod_gate_kappa <= 0
                 or not math.isfinite(self.modulation_lr_scale) or self.modulation_lr_scale <= 0):
             raise ValueError("neuromodulator gate kappa and modulation LR scale must be positive")
+        if (not math.isfinite(self.modulation_responsiveness_max_log_gain)
+                or self.modulation_responsiveness_max_log_gain <= 0
+                or not math.isfinite(self.modulation_responsiveness_lambda)
+                or self.modulation_responsiveness_lambda < 0):
+            raise ValueError("responsiveness gain must be positive and its penalty nonnegative")
         valid_groups = {"backbone", "moe", "workspace", "modulation", "task_head"}
         if not self.neuromod_groups or set(self.neuromod_groups) - valid_groups:
             raise ValueError("unknown neuromodulator parameter group")
@@ -230,6 +245,10 @@ def core_training_args(config: ArchitectureConfig | None = None) -> list[str]:
         "--neuromod-consolidation-lambda", str(cfg.neuromod_consolidation_lambda),
         "--neuromod-range", str(cfg.neuromod_range), "--neuromod-every",
         str(cfg.neuromod_every), "--neuromod-slew", str(cfg.neuromod_slew),
+        "--neuromod-clip-rate-threshold", str(cfg.neuromod_clip_rate_threshold),
+        "--mod-responsiveness-max-log-gain",
+        str(cfg.modulation_responsiveness_max_log_gain),
+        "--mod-responsiveness-lambda", str(cfg.modulation_responsiveness_lambda),
         "--total-steps", str(cfg.total_steps), "--checkpoint-every", str(cfg.checkpoint_every),
         "--seed", str(cfg.seed), "--fp32", "--no-segment-diagnostics",
     ]

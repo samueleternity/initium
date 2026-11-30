@@ -52,6 +52,9 @@ class LanguageWorldModel(nn.Module):
             workspace_num_slots=architecture.workspace_num_slots,
             workspace_key_dim=architecture.workspace_key_dim,
             workspace_scan_chunk=architecture.workspace_scan_chunk,
+            workspace_readback_prediction_lambda=(
+                architecture.workspace_readback_prediction_lambda
+            ),
             modulation_enabled=architecture.modulation,
             modulation_targets=architecture.modulation_targets,
             modulation_blocks=architecture.modulation_blocks,
@@ -60,6 +63,10 @@ class LanguageWorldModel(nn.Module):
             modulation_alphas=architecture.modulation_alphas,
             modulation_lambda=architecture.modulation_lambda,
             modulation_temporal_lambda=architecture.modulation_temporal_lambda,
+            modulation_responsiveness_max_log_gain=(
+                architecture.modulation_responsiveness_max_log_gain
+            ),
+            modulation_responsiveness_lambda=architecture.modulation_responsiveness_lambda,
             modulation_meta_responsiveness="responsiveness" in architecture.effective_neuromod_arms,
         )
         self.output_projection = nn.Linear(hidden_size, vocab_size, bias=False)
@@ -85,7 +92,11 @@ class LanguageWorldModel(nn.Module):
 
     def pop_modulation_aux_loss(self):
         head = getattr(self.backbone, "modulation_head", None)
-        return head.pop_aux_loss() if head is not None else None
+        modulation_loss = head.pop_aux_loss() if head is not None else None
+        workspace = getattr(self.backbone, "parallel_workspace", None)
+        workspace_loss = workspace.pop_aux_loss() if workspace is not None else None
+        losses = [loss for loss in (modulation_loss, workspace_loss) if loss is not None]
+        return sum(losses[1:], losses[0]) if losses else None
 
 
 def pool_sequence(hidden: torch.Tensor, attention_mask: torch.Tensor | None = None):

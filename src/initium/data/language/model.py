@@ -52,6 +52,7 @@ class LanguageWorldModel(nn.Module):
             workspace_num_slots=architecture.workspace_num_slots,
             workspace_key_dim=architecture.workspace_key_dim,
             workspace_scan_chunk=architecture.workspace_scan_chunk,
+            workspace_write_topk=architecture.workspace_write_topk,
             workspace_readback_prediction_lambda=(
                 architecture.workspace_readback_prediction_lambda
             ),
@@ -77,7 +78,12 @@ class LanguageWorldModel(nn.Module):
             modulation_responsiveness_lambda=architecture.modulation_responsiveness_lambda,
             modulation_meta_responsiveness="responsiveness" in architecture.effective_neuromod_arms,
         )
-        self.output_projection = nn.Linear(hidden_size, vocab_size, bias=False)
+        token_adapter = getattr(self.backbone.backbone, "in_adapter", None)
+        if (not isinstance(token_adapter, nn.Linear)
+                or token_adapter.in_features != vocab_size
+                or token_adapter.out_features != hidden_size):
+            raise ValueError("tied language embeddings require a vocab-to-hidden linear input adapter")
+        nn.init.normal_(token_adapter.weight, std=0.02)
         self.objective_heads = LanguageObjectiveHeads(hidden_size, action_vocab_size or vocab_size)
 
     def encode(self, token_ids: torch.Tensor, *, reset_state: bool = True):
@@ -96,7 +102,12 @@ class LanguageWorldModel(nn.Module):
 
     def forward(self, token_ids: torch.Tensor, *, reset_state: bool = True) -> LanguageModelOutput:
         hidden, state = self.encode(token_ids, reset_state=reset_state)
-        return LanguageModelOutput(self.output_projection(hidden), hidden, state)
+        logits = torch.nn.functional.linear(hidden, self.output_weight())
+        return LanguageModelOutput(logits, hidden, state)
+
+    def output_weight(self) -> torch.Tensor:
+        """Return the transposed input embedding matrix for tied vocabulary logits."""
+        return self.backbone.backbone.in_adapter.weight.t()
 
     def pop_modulation_aux_loss(self):
         head = getattr(self.backbone, "modulation_head", None)

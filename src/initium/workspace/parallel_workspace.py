@@ -46,6 +46,7 @@ class ParallelWorkspace(nn.Module):
         num_slots: int = 5,
         key_dim: int = 64,
         chunk: int = 32,
+        write_topk: int = 0,
         moe_feed: bool = False,
         readback_prediction_lambda: float = 0.0,
         read_before_write: bool = False,
@@ -60,6 +61,8 @@ class ParallelWorkspace(nn.Module):
         super().__init__()
         if min(d_model, num_slots, key_dim, chunk) < 1:
             raise ValueError("parallel workspace dimensions must be positive")
+        if not 0 <= write_topk <= num_slots:
+            raise ValueError("write_topk must be between zero and num_slots")
         if not math.isfinite(readback_prediction_lambda) or readback_prediction_lambda < 0:
             raise ValueError("readback prediction loss weight must be finite and nonnegative")
         if not math.isfinite(retrieval_lambda) or retrieval_lambda < 0:
@@ -73,6 +76,7 @@ class ParallelWorkspace(nn.Module):
         if not math.isfinite(retrieval_temperature) or retrieval_temperature <= 0:
             raise ValueError("retrieval temperature must be finite and positive")
         self.d_model, self.num_slots, self.key_dim, self.chunk = d_model, num_slots, key_dim, chunk
+        self.write_topk = int(write_topk)
         self.scale = key_dim**-0.5
         # This mask is invariant across batches and steps. A non-persistent
         # buffer follows .to(device) without changing checkpoint state dicts.
@@ -368,6 +372,10 @@ class ParallelWorkspace(nn.Module):
             rd = None if routed is None else self.Wm(self.moe_norm(routed.detach().float()))
             src = h
             w = (self.Wk(h) @ self.slot_keys.t() * self.scale).softmax(-1)
+            if self.write_topk:
+                values, indices = w.topk(self.write_topk, dim=-1)
+                w = torch.zeros_like(w).scatter(-1, indices, values)
+                w = w / w.sum(-1, keepdim=True).clamp_min(torch.finfo(w.dtype).tiny)
             u = (torch.sigmoid(self.Wu(h)) * w).clamp(max=1.0 - 1e-3)
             if valid_mask is not None:  # padding never writes
                 u = u * valid_mask.unsqueeze(-1).to(u.dtype)

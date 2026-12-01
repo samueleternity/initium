@@ -41,6 +41,7 @@ class ArchitectureConfig:
     workspace_parallel_dense: bool = True
     workspace_block_index: int = 1
     workspace_num_slots: int = 128
+    workspace_write_topk: int = 2
     workspace_key_dim: int = 64
     workspace_scan_chunk: int = 32
     workspace_readback_prediction_lambda: float = 0.0
@@ -95,6 +96,8 @@ class ArchitectureConfig:
             raise ValueError("parallel workspace requires blocks after workspace_block_index")
         if min(self.workspace_num_slots, self.workspace_key_dim, self.workspace_scan_chunk) < 1:
             raise ValueError("workspace dimensions and scan chunk must be positive")
+        if not 0 <= self.workspace_write_topk <= self.workspace_num_slots:
+            raise ValueError("workspace write top-k must be between zero and the slot count")
         if (not math.isfinite(self.workspace_readback_prediction_lambda)
                 or self.workspace_readback_prediction_lambda < 0):
             raise ValueError("workspace readback prediction weight must be finite and nonnegative")
@@ -196,6 +199,9 @@ class LanguageRunConfig:
     batch_size: int = 16
     learning_rate: float = 3e-4
     minimum_learning_rate: float = 3e-5
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.95
+    accum_steps: int = 1
     weight_decay: float = 0.1
     warmup_steps: int = 1_000
     evaluate_every: int = 1_000
@@ -222,6 +228,9 @@ class LanguageRunConfig:
                 or self.minimum_learning_rate > self.learning_rate or self.weight_decay < 0
                 or self.max_grad_norm <= 0 or self.warmup_steps < 0):
             raise ValueError("learning rates must be positive and weight decay nonnegative")
+        if (not 0.0 <= self.adam_beta1 < 1.0 or not 0.0 <= self.adam_beta2 < 1.0
+                or self.accum_steps < 1):
+            raise ValueError("Adam betas must be in [0, 1) and accum_steps must be positive")
         if any(not math.isfinite(value) or value < 0
                for value in self.objective_sampling_weights.values()):
             raise ValueError("objective sampling weights must be nonnegative")

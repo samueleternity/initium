@@ -20,13 +20,15 @@ from initium.data.language.model import LanguageWorldModel, pool_sequence
 from initium.data.language.objectives import (
     LossBundle,
     causal_lm_loss,
+    chunked_lm_loss,
+    chunked_lm_token_losses,
     logic_state_loss,
     same_state_loss,
     transition_loss,
 )
 from initium.data.language.packed_stream import PackedTokenBatchStream
 from initium.data.language.tokenizer import load_tokenizer
-from initium.data.language.trainer import InterleavedTrainer
+from initium.data.language.trainer import AccumulatedBatches, InterleavedTrainer
 from initium.data.language.workspace_key_value import (
     answer_accuracy as workspace_kv_answer_accuracy,
     key_value_retrieval_loss,
@@ -49,10 +51,14 @@ def _parse_args():
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--accum-steps", type=int,
+                        help="text microbatches per optimizer step; each microbatch backpropagates separately")
     parser.add_argument("--hidden-size", type=int)
     parser.add_argument("--learning-rate", "--lr", dest="learning_rate", type=float)
     parser.add_argument("--minimum-learning-rate", "--lr-min", dest="minimum_learning_rate", type=float)
     parser.add_argument("--weight-decay", type=float)
+    parser.add_argument("--adam-beta1", type=float)
+    parser.add_argument("--adam-beta2", type=float)
     parser.add_argument("--warmup-steps", type=int)
     parser.add_argument("--evaluate-every", type=int)
     parser.add_argument("--evaluation-batches", type=int)
@@ -68,6 +74,11 @@ def _parse_args():
     parser.add_argument("--modulation-pathway-diagnostics",
                         action=argparse.BooleanOptionalAction, default=True,
                         help="evaluate each active modulation target bypassed individually and all together")
+    parser.add_argument("--context-use-diagnostics",
+                        action=argparse.BooleanOptionalAction, default=True,
+                        help="compare workspace full/bypass text loss on repeated-token and position buckets")
+    parser.add_argument("--context-diagnostic-batches", type=int,
+                        help="fixed validation batches used by context-use diagnostics; defaults to evaluation-batches")
     parser.add_argument("--max-grad-norm", type=float)
     parser.add_argument("--log-every", type=int)
     parser.add_argument("--total-steps", type=int)
@@ -94,6 +105,8 @@ def _parse_args():
     parser.add_argument("--workspace-parallel-dense", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--workspace-block-index", type=int)
     parser.add_argument("--workspace-num-slots", type=int)
+    parser.add_argument("--workspace-write-topk", type=int,
+                        help="slots receiving write mass per token; 0 uses dense soft writes")
     parser.add_argument("--workspace-key-dim", type=int)
     parser.add_argument("--workspace-scan-chunk", type=int)
     parser.add_argument("--workspace-readback-prediction-lambda", type=float,
@@ -184,7 +197,9 @@ def _optimizer_groups(model, weight_decay, modulation_lr_scale=1.0):
         if not parameter.requires_grad:
             continue
         group = InterleavedTrainer._parameter_group(name)
-        decay = weight_decay if parameter.ndim >= 2 and not name.endswith("embedding.weight") else 0.0
+        decay = weight_decay if parameter.ndim >= 2 and not name.endswith(
+            ("embedding.weight", "in_adapter.weight")
+        ) else 0.0
         grouped.setdefault((group, decay), []).append(parameter)
     return [{"params": params, "nm_group": group, "weight_decay": decay,
              "lr_multiplier": modulation_lr_scale if group == "modulation" else 1.0}
@@ -204,6 +219,7 @@ def _apply_cli_overrides(config, args):
         "workspace_parallel_dense": "workspace_parallel_dense",
         "workspace_block_index": "workspace_block_index",
         "workspace_num_slots": "workspace_num_slots",
+        "workspace_write_topk": "workspace_write_topk",
         "workspace_key_dim": "workspace_key_dim",
         "workspace_scan_chunk": "workspace_scan_chunk",
         "workspace_readback_prediction_lambda": "workspace_readback_prediction_lambda",
@@ -291,7 +307,8 @@ def _apply_cli_overrides(config, args):
         "tokenizer_path": "tokenizer_path", "vocab_size": "vocab_size",
         "hidden_size": "hidden_size", "batch_size": "batch_size",
         "learning_rate": "learning_rate", "minimum_learning_rate": "minimum_learning_rate",
-        "weight_decay": "weight_decay", "warmup_steps": "warmup_steps",
+        "weight_decay": "weight_decay", "adam_beta1": "adam_beta1", "adam_beta2": "adam_beta2",
+        "accum_steps": "accum_steps", "warmup_steps": "warmup_steps",
         "evaluate_every": "evaluate_every", "evaluation_batches": "evaluation_batches",
         "max_grad_norm": "max_grad_norm", "log_every": "log_every",
         "max_sequence_tokens": "max_sequence_tokens",
@@ -347,9 +364,11 @@ def _forward_loss(model, collator, tokenizer, device, objective, rows, *, split=
     if objective == "text":
         batch = collator.text(rows)
         ids, labels = batch["input_ids"].to(device), batch["labels"].to(device)
-        output = model(ids)
+        hidden, _ = model.encode(ids)
         auxiliary = model.pop_modulation_aux_loss()
-        return LossBundle(text=causal_lm_loss(output.logits, labels), auxiliary=auxiliary)
+        return LossBundle(
+            text=chunked_lm_loss(hidden, model.output_weight(), labels), auxiliary=auxiliary
+        )
     if objective == "same_state":
         batch = collator.same_state(rows)
         first, _ = model.encode(batch["first_ids"].to(device))
@@ -393,9 +412,11 @@ def _forward_loss(model, collator, tokenizer, device, objective, rows, *, split=
             raise ValueError("dialogue batch contains no training-split conversations")
         batch = collator.dialogue(encoded)
         ids, labels = batch["input_ids"].to(device), batch["labels"].to(device)
-        output = model(ids)
+        hidden, _ = model.encode(ids)
         auxiliary = model.pop_modulation_aux_loss()
-        return LossBundle(dialogue=causal_lm_loss(output.logits, labels), auxiliary=auxiliary)
+        return LossBundle(
+            dialogue=chunked_lm_loss(hidden, model.output_weight(), labels), auxiliary=auxiliary
+        )
     if objective == "workspace_kv":
         batch = collator.workspace_key_value(rows)
         ids = batch["input_ids"].to(device)
@@ -634,7 +655,9 @@ def _runtime_diagnostics(model, trainer, device) -> dict:
             getattr(trainer, "last_gradient_group_norms", {})
         ),
         "learning_rates": learning_rates,
-        "parallel_workspace": _module_diagnostics(getattr(pws, "last_diag", {})),
+        "parallel_workspace": _module_diagnostics(getattr(pws, "last_diag", {})) | (
+            {"write_topk": float(pws.write_topk)} if pws is not None else {}
+        ),
         "modulation": _module_diagnostics(getattr(modulation, "last_diagnostics", {})),
         "modulation_ssm": _module_diagnostics(ssm),
         "modulation_alpha_scale": (float(modulation.alpha_scale)
@@ -653,15 +676,62 @@ def _runtime_diagnostics(model, trainer, device) -> dict:
     return report
 
 
+@torch.inference_mode()
+def _context_use_report(model, rows_by_batch, collator, device):
+    """Measure next-token NLL by prior token reuse and sequence position."""
+    categories = ("seen", "new", "pos<128", "pos>=1024")
+    totals = {name: [0.0, 0] for name in categories}
+    was_training = model.training
+    model.eval()
+    try:
+        for rows in rows_by_batch:
+            batch = collator.text(rows)
+            ids = batch["input_ids"].to(device)
+            labels = batch["labels"].to(device)
+            hidden, _ = model.encode(ids)
+            model.pop_modulation_aux_loss()
+            nll = chunked_lm_token_losses(hidden, model.output_weight(), labels)
+            target = labels[:, 1:]
+            valid = target.ne(-100)
+            positions = torch.arange(target.size(1), device=device).expand_as(target)
+            causal = torch.ones(
+                target.size(1), target.size(1), dtype=torch.bool, device=device
+            ).tril()
+            prior_match = (target.unsqueeze(-1) == ids[:, :-1].unsqueeze(1))
+            prior_match &= causal.unsqueeze(0)
+            seen = prior_match.any(-1) & valid
+            masks = {
+                "seen": seen,
+                "new": valid & ~seen,
+                "pos<128": valid & (positions < 128),
+                "pos>=1024": valid & (positions >= 1024),
+            }
+            for name, mask in masks.items():
+                totals[name][0] += float(nll[mask].sum().float().cpu())
+                totals[name][1] += int(mask.sum().item())
+    finally:
+        model.train(was_training)
+    return {
+        name: round(total / max(count, 1), 5)
+        for name, (total, count) in totals.items()
+    } | {f"{name}_tokens": count for name, (_, count) in totals.items()}
+
+
 def main():
     args = _parse_args()
     config = _apply_cli_overrides(LanguageRunConfig.load(args.config), args)
     for name in ("batch_size", "hidden_size", "learning_rate", "minimum_learning_rate",
+                 "adam_beta1", "adam_beta2", "accum_steps",
                  "weight_decay", "warmup_steps", "evaluate_every", "evaluation_batches",
                  "max_grad_norm", "log_every", "max_sequence_tokens"):
         setattr(args, name, getattr(config, name))
-    if args.batch_size < 1 or args.evaluate_every < 1 or args.evaluation_batches < 1:
-        raise SystemExit("batch size and evaluation intervals must be positive")
+    if (args.batch_size < 1 or args.accum_steps < 1 or args.evaluate_every < 1
+            or args.evaluation_batches < 1):
+        raise SystemExit("batch size, accumulation, and evaluation intervals must be positive")
+    if args.context_diagnostic_batches is None:
+        args.context_diagnostic_batches = args.evaluation_batches
+    if args.context_diagnostic_batches < 1:
+        raise SystemExit("--context-diagnostic-batches must be positive")
     if args.evaluation_log_every is None:
         args.evaluation_log_every = args.evaluate_every
     if args.evaluation_log_every < 1 or args.evaluation_log_every % args.evaluate_every:
@@ -744,6 +814,7 @@ def main():
     optimizer = torch.optim.AdamW(
         _optimizer_groups(model, args.weight_decay, architecture.modulation_lr_scale),
         lr=args.learning_rate,
+        betas=(args.adam_beta1, args.adam_beta2),
     )
     nm_arms = set(architecture.effective_neuromod_arms)
     nm_mode = "plasticity" if "plasticity" in nm_arms else (
@@ -791,6 +862,8 @@ def main():
         "validation_text_hashes": [file_sha256(path) for path in validation_shards],
         "batch_size": args.batch_size, "hidden_size": args.hidden_size,
         "learning_rate": args.learning_rate, "minimum_learning_rate": args.minimum_learning_rate,
+        "adam_betas": [args.adam_beta1, args.adam_beta2],
+        "accum_steps": args.accum_steps,
         "warmup_steps": args.warmup_steps, "weight_decay": args.weight_decay,
         "max_grad_norm": args.max_grad_norm,
         "evaluate_every": args.evaluate_every,
@@ -802,6 +875,8 @@ def main():
     (args.output_dir / "diagnostics_config.json").write_text(json.dumps({
         "workspace_dependency_diagnostics": args.workspace_dependency_diagnostics,
         "modulation_pathway_diagnostics": args.modulation_pathway_diagnostics,
+        "context_use_diagnostics": args.context_use_diagnostics,
+        "context_diagnostic_batches": args.context_diagnostic_batches,
         "evaluation_batches": args.evaluation_batches,
         "log_every": args.log_every,
         "evaluation_log_every": args.evaluation_log_every,
@@ -868,11 +943,16 @@ def main():
     workspace_diagnostic_rows = None
     if "text" in validation_streams and (
         args.workspace_dependency_diagnostics or args.modulation_pathway_diagnostics
+        or args.context_use_diagnostics
     ):
         text_validation_stream = validation_streams["text"]
         validation_state = text_validation_stream.state_dict()
         workspace_diagnostic_rows = [
-            text_validation_stream.next_batch() for _ in range(args.evaluation_batches)
+            text_validation_stream.next_batch() for _ in range(max(
+                args.evaluation_batches if (args.workspace_dependency_diagnostics
+                                            or args.modulation_pathway_diagnostics) else 0,
+                args.context_diagnostic_batches if args.context_use_diagnostics else 0,
+            ))
         ]
         text_validation_stream.load_state_dict(validation_state)
     workspace_kv_diagnostic_rows = None
@@ -901,6 +981,12 @@ def main():
         names = list(streams)
         objective = sampler_rng.choices(names, weights=[sampling[name] for name in names], k=1)[0]
         rows = streams[objective].next_batch()
+        if objective == "text" and args.accum_steps > 1:
+            microbatches = [rows]
+            microbatches.extend(
+                streams[objective].next_batch() for _ in range(args.accum_steps - 1)
+            )
+            rows = AccumulatedBatches(tuple(microbatches))
         if objective == "dialogue":
             rows = [row for row in rows if row.get("split", "train") == "train"]
             if not rows:
@@ -917,7 +1003,12 @@ def main():
         pending_retention_drop, pending_lesson_event = 0.0, False
         window_steps += 1
         if objective == "text":
-            window_text_tokens += sum(len(row["input_ids"]) for row in rows)
+            text_microbatches = rows.batches if isinstance(rows, AccumulatedBatches) else (rows,)
+            window_text_tokens += sum(
+                len(row["input_ids"])
+                for microbatch in text_microbatches
+                for row in microbatch
+            )
         if result.step % args.log_every == 0:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -1058,6 +1149,38 @@ def main():
                                  "pending_retention_drop": pending_retention_drop,
                                  "pending_lesson_event": pending_lesson_event})
     print(f"training complete at step {trainer.step_index}; checkpoint={checkpoint_path}", flush=True)
+    if args.context_use_diagnostics and workspace_diagnostic_rows is not None:
+        backbone = model.backbone
+        old_bypass = backbone.workspace_eval_bypass
+        diagnostic_rows = workspace_diagnostic_rows[:args.context_diagnostic_batches]
+        context_reports = {}
+        try:
+            for label, bypass in (("full", False), ("bypass", True)):
+                backbone.workspace_eval_bypass = bypass
+                context_reports[label] = _context_use_report(
+                    model, diagnostic_rows, collator, device
+                )
+                print(f"context_use {label} {json.dumps(context_reports[label], sort_keys=True)}",
+                      flush=True)
+        finally:
+            backbone.workspace_eval_bypass = old_bypass
+        delta = {
+            key: round(context_reports["bypass"][key] - context_reports["full"][key], 5)
+            for key in ("seen", "new", "pos<128", "pos>=1024")
+        }
+        print(f"context_use bypass_minus_full {json.dumps(delta, sort_keys=True)}", flush=True)
+        context_record = {
+            "step": trainer.step_index,
+            "full": context_reports["full"],
+            "bypass": context_reports["bypass"],
+            "bypass_minus_full": delta,
+        }
+        (args.output_dir / "context_use_metrics.json").write_text(
+            json.dumps(context_record, indent=2) + "\n", encoding="utf-8"
+        )
+        if args.diagnostics_jsonl:
+            with diagnostics_path.open("a", encoding="utf-8") as report:
+                report.write(json.dumps({"event": "context_use", **context_record}) + "\n")
     if workspace_kv_test_path is not None and config.loss_weights.workspace_kv > 0:
         test_stream = _batches(
             [workspace_kv_test_path], args.batch_size, config.seed + 20_261, split="test"

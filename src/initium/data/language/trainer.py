@@ -30,6 +30,17 @@ class StepResult:
     loss_gate_applied: bool = False
 
 
+@dataclass(frozen=True)
+class AccumulatedBatches:
+    """Several microbatches for one objective, averaged into one optimizer step."""
+
+    batches: tuple[object, ...]
+
+    def __post_init__(self):
+        if not self.batches:
+            raise ValueError("an accumulated optimizer step needs at least one microbatch")
+
+
 class InterleavedTrainer:
     """Shared optimizer loop with LR modulation, gradient gates, and consolidation."""
 
@@ -103,7 +114,7 @@ class InterleavedTrainer:
             return "workspace"
         if ".modulation_head." in name:
             return "modulation"
-        if name.startswith(("objective_heads.", "output_projection.")):
+        if name.startswith("objective_heads."):
             return "task_head"
         return "backbone"
 
@@ -155,19 +166,54 @@ class InterleavedTrainer:
         self.model.train()
         self._set_learning_rates(self.step_index)
         self.optimizer.zero_grad(set_to_none=True)
-        losses = [forward_loss(name, batch) for name, batch in objective_batches.items()]
-        components: dict[str, list[torch.Tensor]] = {}
-        for bundle in losses:
-            for name in ("text", "same_state", "transition", "logic", "dialogue",
-                         "workspace_kv", "auxiliary"):
-                value = getattr(bundle, name)
-                if value is not None:
-                    components.setdefault(name, []).append(value)
-        means = {name: torch.stack(values).mean() for name, values in components.items()}
-        total = LossBundle(**means).total(self.weights) + self._consolidation_penalty()
-        if not torch.isfinite(total):
-            raise FloatingPointError(f"non-finite language objective at step {self.step_index + 1}")
-        total.backward()
+        accumulated = (len(objective_batches) == 1
+                       and isinstance(next(iter(objective_batches.values())), AccumulatedBatches))
+        if accumulated:
+            objective = next(iter(objective_batches))
+            microbatches = objective_batches[objective].batches
+            component_sums: dict[str, torch.Tensor] = {}
+            objective_total = None
+            for batch in microbatches:
+                bundle = forward_loss(objective, batch)
+                micro_total = bundle.total(self.weights)
+                if not torch.isfinite(micro_total):
+                    self.optimizer.zero_grad(set_to_none=True)
+                    raise FloatingPointError(
+                        f"non-finite language objective at step {self.step_index + 1}"
+                    )
+                (micro_total / len(microbatches)).backward()
+                objective_total = (micro_total.detach() / len(microbatches)
+                                   if objective_total is None else
+                                   objective_total + micro_total.detach() / len(microbatches))
+                for name in ("text", "same_state", "transition", "logic", "dialogue",
+                             "workspace_kv", "auxiliary"):
+                    value = getattr(bundle, name)
+                    if value is not None:
+                        component_sums[name] = component_sums.get(name, torch.zeros_like(
+                            value.detach(), dtype=torch.float32
+                        )) + value.detach().float() / len(microbatches)
+            means = component_sums
+            consolidation = self._consolidation_penalty()
+            if not torch.isfinite(consolidation):
+                self.optimizer.zero_grad(set_to_none=True)
+                raise FloatingPointError(f"non-finite consolidation penalty at step {self.step_index + 1}")
+            if consolidation.requires_grad:
+                consolidation.backward()
+            total = objective_total + consolidation.detach()
+        else:
+            losses = [forward_loss(name, batch) for name, batch in objective_batches.items()]
+            components: dict[str, list[torch.Tensor]] = {}
+            for bundle in losses:
+                for name in ("text", "same_state", "transition", "logic", "dialogue",
+                             "workspace_kv", "auxiliary"):
+                    value = getattr(bundle, name)
+                    if value is not None:
+                        components.setdefault(name, []).append(value)
+            means = {name: torch.stack(values).mean() for name, values in components.items()}
+            total = LossBundle(**means).total(self.weights) + self._consolidation_penalty()
+            if not torch.isfinite(total):
+                raise FloatingPointError(f"non-finite language objective at step {self.step_index + 1}")
+            total.backward()
         params = [parameter for parameter in self.model.parameters() if parameter.grad is not None]
         all_grad_norms = []
         grouped_grad_norms: dict[str, list[torch.Tensor]] = {}

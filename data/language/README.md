@@ -40,7 +40,7 @@ corpus when trained for more steps.
 7. `collators.py` builds padded objective batches while keeping state-pair IDs
    explicit and assistant-only dialogue labels masked correctly. `model.py`
    assembles the requested split-graph Mamba1 model, parallel dense
-   workspace, modulation path, causal output projection, and JEPA/logic heads.
+   workspace, modulation path, tied input/output token embeddings, and JEPA/logic heads.
    `trainer.py` and `train.py` connect all objectives to one optimizer loop.
    The runner applies composed neuromodulator arms, a validation-based
    retention signal, gradient and loss outlier gates, consolidation, held-out
@@ -143,7 +143,10 @@ evaluation intervals it also
 compares held-out text loss with full workspace readback, workspace bypass, and
 shuffled readback. At reported evaluations, modulation diagnostics compare full
 modulation with each active target removed individually and all targets removed
-together, on the same validation windows. A positive `modulation_<target>_bypass_loss_delta`
+together, on the same validation windows. The final report also separates
+full-workspace and bypass NLL for tokens repeated earlier in the window, tokens
+not seen earlier, and short/long position buckets; it is saved to
+`context_use_metrics.json`. A positive `modulation_<target>_bypass_loss_delta`
 means removing that target increased loss. These ablations are observational
 diagnostics and do not change the optimizer or neuromodulator updates. Disable
 the extra forward passes with `--no-modulation-pathway-diagnostics`.
@@ -154,7 +157,12 @@ Core-style overrides include `--split-graph-num-blocks`,
 `--mod-blocks`, `--mod-rank`, `--mod-lambda`, `--neuromod-combine`,
 `--neuromod-range`, `--neuromod-every`, `--neuromod-slew`,
 `--neuromod-groups`, `--batch-size`, `--hidden-size`, `--lr`, `--lr-min`,
-`--warmup-steps`, `--total-steps`, and `--checkpoint-every`. Run
+`--warmup-steps`, `--total-steps`, and `--checkpoint-every`. Text gradients can
+be accumulated across independently backpropagated microbatches with
+`--accum-steps`; `--adam-beta1` and `--adam-beta2` control AdamW's moments.
+The language config defaults to beta2 0.95 and sparse workspace writes to the
+two strongest slots (`--workspace-write-topk 0` restores dense soft writes).
+Run
 `initium-train-language --help` for the full list. Overrides are validated and
 stored in `resolved_config.json`. Training-affecting changes produce a different
 checkpoint fingerprint; the output cadence flags described below are safe to

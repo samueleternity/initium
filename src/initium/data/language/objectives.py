@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from initium.data.language.config import LossWeights
 
@@ -19,6 +20,59 @@ def causal_lm_loss(logits: torch.Tensor, token_ids: torch.Tensor, *, ignore_inde
         return logits.sum() * 0.0
     return F.cross_entropy(logits[:, :-1].reshape(-1, logits.size(-1)),
                            targets, ignore_index=ignore_index)
+
+
+def chunked_lm_loss(hidden: torch.Tensor, weight: torch.Tensor, token_ids: torch.Tensor,
+                    *, chunk: int = 2048, ignore_index: int = -100) -> torch.Tensor:
+    """Next-token CE with chunked vocabulary projection and recomputed backward."""
+    if hidden.ndim != 3 or token_ids.ndim != 2 or hidden.shape[:2] != token_ids.shape:
+        raise ValueError("hidden states and token IDs must have compatible (batch, time) shapes")
+    if chunk < 1:
+        raise ValueError("chunk must be positive")
+    if hidden.size(1) < 2:
+        return hidden.sum() * 0.0
+    states = hidden[:, :-1].reshape(-1, hidden.size(-1))
+    targets = token_ids[:, 1:].reshape(-1)
+    count = targets.ne(ignore_index).sum().clamp_min(1)
+
+    def part(states_chunk, output_weight, target_chunk):
+        logits = F.linear(states_chunk, output_weight)
+        return F.cross_entropy(
+            logits, target_chunk, ignore_index=ignore_index, reduction="sum"
+        )
+
+    total = hidden.new_zeros((), dtype=torch.float32)
+    for start in range(0, states.size(0), chunk):
+        state_chunk = states[start : start + chunk]
+        target_chunk = targets[start : start + chunk]
+        if torch.is_grad_enabled() and (state_chunk.requires_grad or weight.requires_grad):
+            total = total + checkpoint(
+                part, state_chunk, weight, target_chunk, use_reentrant=False
+            )
+        else:
+            total = total + part(state_chunk, weight, target_chunk)
+    return total / count
+
+
+@torch.no_grad()
+def chunked_lm_token_losses(hidden: torch.Tensor, weight: torch.Tensor,
+                            token_ids: torch.Tensor, *, chunk: int = 2048,
+                            ignore_index: int = -100) -> torch.Tensor:
+    """Per-target next-token CE without retaining a full-sequence vocabulary tensor."""
+    if hidden.ndim != 3 or token_ids.ndim != 2 or hidden.shape[:2] != token_ids.shape:
+        raise ValueError("hidden states and token IDs must have compatible (batch, time) shapes")
+    if chunk < 1:
+        raise ValueError("chunk must be positive")
+    states = hidden[:, :-1].reshape(-1, hidden.size(-1))
+    targets = token_ids[:, 1:].reshape(-1)
+    losses = hidden.new_zeros(targets.shape, dtype=torch.float32)
+    for start in range(0, states.size(0), chunk):
+        end = min(start + chunk, states.size(0))
+        logits = F.linear(states[start:end].float(), weight.float())
+        losses[start:end] = F.cross_entropy(
+            logits, targets[start:end], reduction="none", ignore_index=ignore_index
+        )
+    return losses.view_as(token_ids[:, 1:])
 
 
 def same_state_loss(first: torch.Tensor, second: torch.Tensor, *, variance_weight: float = 1.0,

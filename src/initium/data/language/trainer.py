@@ -110,7 +110,8 @@ class InterleavedTrainer:
 
     @staticmethod
     def _parameter_group(name: str) -> str:
-        if ".parallel_workspace." in name or ".workspace." in name:
+        if (".parallel_workspace." in name or ".workspace_broadcast." in name
+                or ".workspace." in name):
             return "workspace"
         if ".modulation_head." in name:
             return "modulation"

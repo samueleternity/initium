@@ -191,6 +191,50 @@ fixed `--consolidation-anchor-every` training cadence.
 
 ## Architecture candidate
 
+An experimental MoE specialist-broadcast workspace is available for the
+parallel Mamba language path. Configure a block list such as
+`--workspace-moe-broadcast-blocks 3 4 5 6`, use
+`--no-workspace-parallel-dense` to isolate it from the dense residual
+workspace, and set `--workspace-num-slots` for its shared slot capacity. The
+same learned broadcast module is shared across configured MoE layers, while
+each layer has its own causal slot state so later layers cannot read future
+tokens from an earlier layer's sequence-wide final state. A layer's selected
+experts write to/read from the shared mechanism; the broadcast-enriched result
+feeds the next Mamba layer and its experts. This is an experimental GWT-style
+specialist path, not evidence of cognitive equivalence.
+The MoE workspace recurrence is token-sequential and may dominate runtime at
+long context. On CUDA, `--workspace-moe-compile-recurrence` compiles and
+prewarms the continuous-gate recurrence before optimizer step 1; startup may
+take several minutes, after which the eager Python transition loop is avoided.
+Per-token workspace diagnostics are disabled during training by default and
+collected during evaluation. Enable `--workspace-moe-training-diagnostics` to
+restore per-step read/write metrics at additional runtime cost.
+
+For sequence-parallel slot updates, use
+`--workspace-moe-update-mode parallel_affine` and omit
+`--workspace-moe-compile-recurrence`. This mode derives competitive slot
+weights and write gates from each selected specialist output, then applies the
+causal slot trajectory with the existing chunked affine scan. It keeps
+specialist selection, shared slot access, and broadcast into later layers, but
+changes the write rule: a token's write proposal no longer depends on the
+previous slot contents. It can use more activation memory than the recurrent
+mode because prefix states are available at every token. Treat it as a
+separate architecture experiment and compare loss, workspace bypass/shuffle
+deltas, routing health, and peak VRAM against the recurrent baseline.
+
+Optional `--mod-interlayer-refresh` recalculates the modulation decision from
+each layer's post-broadcast hidden state for the next configured layer. For a
+clean comparison, use `--mod-blocks 4 5 6 7` with MoE broadcast on block 3 or
+earlier. This mode increases compute and changes checkpoint compatibility.
+The MoE broadcast path can be tested without modulation using `--no-modulation`.
+MoE load-balance loss is included in the shared training objective, and the
+usual workspace bypass/shuffle evaluation measures whether broadcast affects
+held-out text loss. Step diagnostics include per-block MoE routing health and
+workspace slot/read metrics. Start with a matched run using
+`--no-workspace-parallel-dense --workspace-moe-broadcast-blocks 3 4 5 6
+--no-modulation`; then compare a fresh run with
+`--modulation --mod-interlayer-refresh --mod-blocks 4 5 6 7`.
+
 `run_config.json` records the requested combination: split-graph Mamba1 with
 four blocks, no DNC memory, token-ID input, 128-slot parallel dense workspace
 on block 1 (64-dimensional keys, scan chunks of 32), modulation, and the four

@@ -107,6 +107,22 @@ def _parse_args():
     parser.add_argument("--workspace-num-slots", type=int)
     parser.add_argument("--workspace-write-topk", type=int,
                         help="slots receiving write mass per token; 0 uses dense soft writes")
+    parser.add_argument("--workspace-moe-broadcast-blocks", nargs="+", type=int,
+                        help="Mamba block indices with sparse MoE specialists and shared-slot broadcast")
+    parser.add_argument("--workspace-moe-num-experts", type=int)
+    parser.add_argument("--workspace-moe-top-k", type=int)
+    parser.add_argument("--workspace-moe-capacity-factor", type=float)
+    parser.add_argument("--workspace-moe-load-balance-alpha", type=float)
+    parser.add_argument("--workspace-moe-residual-scale", type=float)
+    parser.add_argument("--workspace-moe-update-mode",
+                        choices=("recurrent", "parallel_affine"),
+                        help="recurrent state-dependent writes or sequence-parallel affine slot updates")
+    parser.add_argument("--workspace-moe-compile-recurrence",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="compile and prewarm the recurrent MoE workspace transition on CUDA")
+    parser.add_argument("--workspace-moe-training-diagnostics",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="collect expensive per-token MoE workspace diagnostics during training")
     parser.add_argument("--workspace-key-dim", type=int)
     parser.add_argument("--workspace-scan-chunk", type=int)
     parser.add_argument("--workspace-readback-prediction-lambda", type=float,
@@ -138,6 +154,9 @@ def _parse_args():
                             action=argparse.BooleanOptionalAction, default=None,
                             help=f"enable/disable {target} modulation in addition to --mod-targets")
     parser.add_argument("--mod-blocks", nargs="+", type=int)
+    parser.add_argument("--mod-interlayer-refresh", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="refresh modulation from each layer's post-broadcast representation")
     parser.add_argument("--mod-source", choices=("workspace", "backbone", "static"))
     parser.add_argument("--mod-rank", type=int)
     for key in ("dt", "a", "B", "C", "D"):
@@ -220,6 +239,14 @@ def _apply_cli_overrides(config, args):
         "workspace_block_index": "workspace_block_index",
         "workspace_num_slots": "workspace_num_slots",
         "workspace_write_topk": "workspace_write_topk",
+        "workspace_moe_compile_recurrence": "workspace_moe_compile_recurrence",
+        "workspace_moe_update_mode": "workspace_moe_update_mode",
+        "workspace_moe_training_diagnostics": "workspace_moe_training_diagnostics",
+        "workspace_moe_num_experts": "workspace_moe_num_experts",
+        "workspace_moe_top_k": "workspace_moe_top_k",
+        "workspace_moe_capacity_factor": "workspace_moe_capacity_factor",
+        "workspace_moe_load_balance_alpha": "workspace_moe_load_balance_alpha",
+        "workspace_moe_residual_scale": "workspace_moe_residual_scale",
         "workspace_key_dim": "workspace_key_dim",
         "workspace_scan_chunk": "workspace_scan_chunk",
         "workspace_readback_prediction_lambda": "workspace_readback_prediction_lambda",
@@ -232,6 +259,7 @@ def _apply_cli_overrides(config, args):
         "workspace_retrieval_negatives": "workspace_retrieval_negatives",
         "workspace_retrieval_temperature": "workspace_retrieval_temperature",
         "modulation": "modulation",
+        "mod_interlayer_refresh": "modulation_interlayer_refresh",
         "mod_source": "modulation_source",
         "mod_rank": "modulation_rank",
         "mod_lambda": "modulation_lambda",
@@ -296,6 +324,8 @@ def _apply_cli_overrides(config, args):
         )
     if args.mod_blocks is not None:
         arch_values["modulation_blocks"] = tuple(args.mod_blocks)
+    if args.workspace_moe_broadcast_blocks is not None:
+        arch_values["workspace_moe_broadcast_blocks"] = tuple(args.workspace_moe_broadcast_blocks)
     alpha_fields = {"dt": args.mod_alpha_dt, "a": args.mod_alpha_a, "B": args.mod_alpha_B,
                     "C": args.mod_alpha_C, "D": args.mod_alpha_D}
     if any(value is not None for value in alpha_fields.values()):
@@ -475,7 +505,9 @@ def _evaluate_workspace_dependency(
 ):
     """Measure text-loss change when parallel-workspace readback is removed/shuffled."""
     backbone = model.backbone
-    if backbone.parallel_workspace is None:
+    parallel_workspace = getattr(backbone, "parallel_workspace", None)
+    workspace_broadcast = getattr(getattr(backbone, "backbone", None), "workspace_broadcast", None)
+    if parallel_workspace is None and workspace_broadcast is None:
         return {}
     stream_state = stream.state_dict()
     cpu_rng_state = torch.get_rng_state()
@@ -502,9 +534,16 @@ def _evaluate_workspace_dependency(
                         output.logits, batch["labels"].to(device)
                     )))
                     if label == "full":
-                        full_workspace_diagnostics.append(
-                            _module_diagnostics(getattr(backbone.parallel_workspace, "last_diag", {}))
-                        )
+                        diagnostics = dict(getattr(parallel_workspace, "last_diag", {}))
+                        broadcast_diagnostics = getattr(
+                            getattr(backbone.backbone, "workspace_broadcast", None),
+                            "last_diagnostics", lambda: {},
+                        )()
+                        diagnostics.update({
+                            f"moe_{key}": value
+                            for key, value in broadcast_diagnostics.items()
+                        })
+                        full_workspace_diagnostics.append(_module_diagnostics(diagnostics))
             values[f"workspace_{label}_text_loss"] = sum(losses) / max(len(losses), 1)
     finally:
         backbone.workspace_eval_bypass = old_bypass
@@ -642,6 +681,18 @@ def _runtime_diagnostics(model, trainer, device) -> dict:
     backbone = model.backbone
     modulation = getattr(backbone, "modulation_head", None)
     pws = getattr(backbone, "parallel_workspace", None)
+    broadcast_diag = getattr(
+        getattr(backbone, "backbone", None), "last_workspace_broadcast_diagnostics", {}
+    )
+    moe_blocks = getattr(getattr(backbone, "backbone", None), "moe_blocks", None)
+    moe_routing_diag = {}
+    for index, block in enumerate(moe_blocks or ()):
+        last_diagnostics = getattr(block, "last_diagnostics", None)
+        if callable(last_diagnostics):
+            moe_routing_diag.update({
+                f"block{index}_{name}": value
+                for name, value in last_diagnostics().items()
+            })
     ssm = getattr(backbone.backbone, "last_modulation_stats", {})
     learning_rates = {}
     for group in trainer.optimizer.param_groups:
@@ -655,9 +706,12 @@ def _runtime_diagnostics(model, trainer, device) -> dict:
             getattr(trainer, "last_gradient_group_norms", {})
         ),
         "learning_rates": learning_rates,
-        "parallel_workspace": _module_diagnostics(getattr(pws, "last_diag", {})) | (
-            {"write_topk": float(pws.write_topk)} if pws is not None else {}
+        "parallel_workspace": (
+            _module_diagnostics(getattr(pws, "last_diag", {}))
+            | ({"write_topk": float(pws.write_topk)} if pws is not None else {})
+            | _module_diagnostics(broadcast_diag)
         ),
+        "moe_routing": _module_diagnostics(moe_routing_diag),
         "modulation": _module_diagnostics(getattr(modulation, "last_diagnostics", {})),
         "modulation_ssm": _module_diagnostics(ssm),
         "modulation_alpha_scale": (float(modulation.alpha_scale)
@@ -811,6 +865,17 @@ def main():
         vocab_size, hidden_size=config.hidden_size, architecture=architecture,
         pad_token_id=tokenizer.token_to_id("<pad>"),
     ).to(device=device, dtype=torch.float32)
+    if architecture.workspace_moe_compile_recurrence:
+        workspace_broadcast = getattr(model.backbone.backbone, "workspace_broadcast", None)
+        if workspace_broadcast is None:
+            raise SystemExit("compiled MoE recurrence was requested but no MoE workspace was built")
+        if device.type == "cuda":
+            print("precompiling MoE workspace recurrence; first run may take several minutes", flush=True)
+            workspace_broadcast.precompile_recurrence(config.batch_size, device=device)
+            if not workspace_broadcast._compiled_recurrence_failed:
+                print("MoE workspace recurrence precompile complete", flush=True)
+        else:
+            print("CUDA unavailable; MoE workspace recurrence will use eager execution", flush=True)
     optimizer = torch.optim.AdamW(
         _optimizer_groups(model, args.weight_decay, architecture.modulation_lr_scale),
         lr=args.learning_rate,

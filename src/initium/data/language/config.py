@@ -42,6 +42,16 @@ class ArchitectureConfig:
     workspace_block_index: int = 1
     workspace_num_slots: int = 128
     workspace_write_topk: int = 2
+    workspace_moe_broadcast_blocks: tuple[int, ...] = ()
+    workspace_moe_update_mode: str = "recurrent"
+    workspace_moe_compile_recurrence: bool = False
+    workspace_moe_training_diagnostics: bool = False
+    workspace_moe_num_experts: int = 8
+    workspace_moe_top_k: int = 1
+    workspace_moe_capacity_factor: float = 1.5
+    workspace_moe_load_balance_alpha: float = 0.01
+    workspace_moe_residual_scale: float = 1.0
+    modulation_interlayer_refresh: bool = False
     workspace_key_dim: int = 64
     workspace_scan_chunk: int = 32
     workspace_readback_prediction_lambda: float = 0.0
@@ -98,6 +108,33 @@ class ArchitectureConfig:
             raise ValueError("workspace dimensions and scan chunk must be positive")
         if not 0 <= self.workspace_write_topk <= self.workspace_num_slots:
             raise ValueError("workspace write top-k must be between zero and the slot count")
+        if (min(self.workspace_moe_num_experts, self.workspace_moe_top_k) < 1
+                or self.workspace_moe_num_experts < 4
+                or self.workspace_moe_top_k > self.workspace_moe_num_experts
+                or not math.isfinite(self.workspace_moe_capacity_factor)
+                or self.workspace_moe_capacity_factor <= 0
+                or not math.isfinite(self.workspace_moe_load_balance_alpha)
+                or self.workspace_moe_load_balance_alpha < 0
+                or not math.isfinite(self.workspace_moe_residual_scale)
+                or self.workspace_moe_residual_scale < 0):
+            raise ValueError("invalid MoE workspace expert/routing configuration")
+        if any(index < 0 or index >= self.split_graph_num_blocks
+               for index in self.workspace_moe_broadcast_blocks):
+            raise ValueError("MoE workspace broadcast blocks must be inside the backbone")
+        if self.workspace_moe_broadcast_blocks and not self.workspace_num_slots:
+            raise ValueError("MoE workspace broadcast requires positive workspace slots")
+        if self.workspace_moe_compile_recurrence and not self.workspace_moe_broadcast_blocks:
+            raise ValueError("compiled recurrence requires MoE workspace broadcast blocks")
+        if self.workspace_moe_update_mode not in ("recurrent", "parallel_affine"):
+            raise ValueError("MoE workspace update mode must be recurrent or parallel_affine")
+        if (self.workspace_moe_compile_recurrence
+                and self.workspace_moe_update_mode != "recurrent"):
+            raise ValueError("compiled recurrence is only available with recurrent MoE workspace")
+        if (self.workspace_parallel_dense
+                and self.workspace_block_index in self.workspace_moe_broadcast_blocks):
+            raise ValueError(
+                "the dense workspace block cannot also be a MoE broadcast block"
+            )
         if (not math.isfinite(self.workspace_readback_prediction_lambda)
                 or self.workspace_readback_prediction_lambda < 0):
             raise ValueError("workspace readback prediction weight must be finite and nonnegative")
@@ -116,8 +153,8 @@ class ArchitectureConfig:
             raise ValueError("language model assembly requires workspace token-ID input")
         if not self.fp32:
             raise ValueError("the standalone language trainer currently supports FP32 only")
-        if self.modulation and not self.workspace_parallel_dense:
-            raise ValueError("modulation requires the parallel dense workspace")
+        if self.modulation and not (self.workspace_parallel_dense or self.workspace_moe_broadcast_blocks):
+            raise ValueError("modulation requires a parallel dense or MoE broadcast workspace")
         if self.modulation and not self.modulation_targets:
             raise ValueError("enabled modulation requires at least one target")
         if min(self.total_steps, self.checkpoint_every, self.consolidation_anchor_every,
@@ -154,8 +191,9 @@ class ArchitectureConfig:
             raise ValueError("unsupported modulation source")
         if any(target not in ("dt", "a", "B", "C", "D") for target in self.modulation_targets):
             raise ValueError("unsupported modulation target")
-        if self.modulation and (not self.modulation_blocks or min(self.modulation_blocks) <= self.workspace_block_index
-                                or max(self.modulation_blocks) >= self.split_graph_num_blocks):
+        if self.modulation and (not self.modulation_blocks or max(self.modulation_blocks) >= self.split_graph_num_blocks
+                                or (not self.modulation_interlayer_refresh
+                                    and min(self.modulation_blocks) <= self.workspace_block_index)):
             raise ValueError("modulation blocks must be after workspace block and inside backbone")
         if self.neuromod not in {"off", "lr", "plasticity", "gate", "responsiveness", "consolidation", "random"}:
             raise ValueError("unsupported neuromodulator mode")
@@ -239,7 +277,7 @@ class LanguageRunConfig:
             raise ValueError("workspace key/value retrieval weight must be finite and nonnegative")
         if self.loss_weights.workspace_kv > 0:
             if not self.architecture.workspace_parallel_dense:
-                raise ValueError("workspace key/value task requires the parallel workspace")
+                raise ValueError("workspace key/value task requires the parallel dense workspace")
             if not self.architecture.workspace_read_before_write:
                 raise ValueError("workspace key/value task requires workspace_read_before_write")
 
@@ -254,7 +292,8 @@ class LanguageRunConfig:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         weights = LossWeights(**raw.pop("loss_weights", {}))
         architecture_raw = raw.pop("architecture", {})
-        for key in ("neuromod_combine", "neuromod_groups", "modulation_targets", "modulation_blocks"):
+        for key in ("neuromod_combine", "neuromod_groups", "modulation_targets",
+                    "modulation_blocks", "workspace_moe_broadcast_blocks"):
             if key in architecture_raw:
                 architecture_raw[key] = tuple(architecture_raw[key])
         architecture = ArchitectureConfig(**architecture_raw)

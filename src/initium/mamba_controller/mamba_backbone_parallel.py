@@ -73,6 +73,8 @@ from torch.utils.checkpoint import checkpoint
 
 from initium.mamba_controller.numerical_stability import limit_mixer_residual_rms
 from initium.MoE.moe_layer import MoEBlock
+from initium.workspace.broadcast import WorkspaceBroadcast
+from initium.workspace.parallel_moe_broadcast import ParallelMoEWorkspaceBroadcast
 
 try:
     from einops import rearrange
@@ -455,6 +457,14 @@ class MambaBackboneParallel(nn.Module):
         moe_load_balance_alpha: float = 0.01,
         moe_residual_scale: float = 1.0,
         moe_block_isolation: int | None = None,
+        moe_active_blocks: tuple[int, ...] | None = None,
+        workspace_broadcast_blocks: tuple[int, ...] = (),
+        workspace_broadcast_update_mode: str = "recurrent",
+        workspace_broadcast_slots: int = 0,
+        workspace_broadcast_key_dim: int = 64,
+        workspace_broadcast_chunk: int = 32,
+        workspace_broadcast_compile_recurrence: bool = False,
+        workspace_broadcast_training_diagnostics: bool = False,
         activation_checkpointing: bool = False,
         sgr_delta_error_gating: bool = False,
         device: torch.device | None = None,
@@ -468,6 +478,36 @@ class MambaBackboneParallel(nn.Module):
         self.moe_enabled = moe_enabled
         self.activation_checkpointing = bool(activation_checkpointing)
         self.moe_blocks: nn.ModuleList | None = None
+        self.workspace_broadcast_blocks = tuple(int(i) for i in workspace_broadcast_blocks)
+        self.workspace_broadcast_training_diagnostics = bool(
+            workspace_broadcast_training_diagnostics
+        )
+        if workspace_broadcast_update_mode not in ("recurrent", "parallel_affine"):
+            raise ValueError("workspace broadcast update mode must be recurrent or parallel_affine")
+        if workspace_broadcast_compile_recurrence and workspace_broadcast_update_mode != "recurrent":
+            raise ValueError("compiled recurrence applies only to recurrent MoE workspace updates")
+        if any(i < 0 or i >= num_blocks for i in self.workspace_broadcast_blocks):
+            raise ValueError("workspace broadcast block index is outside the backbone")
+        if self.workspace_broadcast_blocks and (not moe_enabled or workspace_broadcast_slots < 1):
+            raise ValueError("workspace broadcast blocks require MoE and positive workspace slots")
+        if self.workspace_broadcast_blocks and workspace_broadcast_update_mode == "parallel_affine":
+            self.workspace_broadcast = ParallelMoEWorkspaceBroadcast(
+                d_model,
+                moe_num_experts,
+                workspace_broadcast_slots,
+                key_dim=workspace_broadcast_key_dim,
+                chunk=workspace_broadcast_chunk,
+            )
+        elif self.workspace_broadcast_blocks:
+            self.workspace_broadcast = WorkspaceBroadcast(
+                d_model,
+                moe_num_experts,
+                workspace_broadcast_slots,
+                compile_recurrence=workspace_broadcast_compile_recurrence,
+            )
+        else:
+            self.workspace_broadcast = None
+        self.last_workspace_broadcast_diagnostics: dict[str, torch.Tensor] = {}
         if moe_block_isolation is not None and not 0 <= moe_block_isolation < num_blocks:
             raise ValueError(
                 f"moe_block_isolation={moe_block_isolation} is outside "
@@ -514,6 +554,10 @@ class MambaBackboneParallel(nn.Module):
         # state dicts remain load-compatible (no parameters or buffers).
         self.output_norm = nn.LayerNorm(d_model, elementwise_affine=False)
         if moe_enabled:
+            active_blocks = (set(range(num_blocks)) if moe_active_blocks is None
+                             else {int(i) for i in moe_active_blocks})
+            if any(i < 0 or i >= num_blocks for i in active_blocks):
+                raise ValueError("active MoE block index is outside the backbone")
             self.moe_blocks = nn.ModuleList(
                 [
                     (
@@ -528,7 +572,9 @@ class MambaBackboneParallel(nn.Module):
                             device=device,
                             dtype=dtype,
                         )
-                        if moe_block_isolation is None or i == moe_block_isolation
+                        if ((moe_active_blocks is not None and i in active_blocks)
+                            or (moe_active_blocks is None
+                                and (moe_block_isolation is None or i == moe_block_isolation)))
                         else nn.Identity()
                     )
                     for i in range(num_blocks)
@@ -705,9 +751,10 @@ class MambaBackboneParallel(nn.Module):
         self,
         x: torch.Tensor,
         *,
-        workspace,
+        workspace=None,
         ws_block: int,
-        ws_state: torch.Tensor,
+        ws_state: torch.Tensor | None,
+        moe_workspace_states: dict[int, torch.Tensor] | None = None,
         token_mask: torch.Tensor | None = None,
         input_token_ids: torch.Tensor | None = None,
         input_valid_mask: torch.Tensor | None = None,
@@ -715,14 +762,26 @@ class MambaBackboneParallel(nn.Module):
         shuffle_readback: bool = False,
         modulation_fn=None,
         mod_blocks=(),
+        interlayer_modulation_refresh: bool = False,
     ):
-        """Backbone with a dense parallel workspace after block ``ws_block``; blocks in
-        ``mod_blocks`` (all > ws_block) are modulated by ``modulation_fn(h_k, aux)``."""
+        """Run the dense workspace and/or recurrent MoE broadcast paths.
+
+        MoE broadcast layers each retain their own causal slot state while
+        sharing the learned broadcast module. Their enriched hidden output is
+        passed into the next backbone layer.
+        """
         h = self._adapt_input(x, input_token_ids=input_token_ids, input_valid_mask=input_valid_mask)
         aux: dict = {}
         mod = None
+        mod_context = None
         mod_stats: dict = {}
         routed = route_code = None
+        moe_workspace_states = dict(moe_workspace_states or {})
+        self.last_workspace_broadcast_diagnostics = {}
+        if self.workspace_broadcast is not None:
+            self.workspace_broadcast.set_diagnostics_enabled(
+                not self.training or self.workspace_broadcast_training_diagnostics
+            )
         for i, block in enumerate(self.blocks):
             if mod is not None and i in mod_blocks:
                 parallel_block = cast(_ParallelBlock, block)
@@ -733,7 +792,33 @@ class MambaBackboneParallel(nn.Module):
                 h = self._run_block(block, h)
             moe_block = None if self.moe_blocks is None else self.moe_blocks[i]
             if isinstance(moe_block, MoEBlock):
-                if i == ws_block and getattr(workspace, "moe_feed", False):
+                if self.workspace_broadcast is not None and i in self.workspace_broadcast_blocks:
+                    base = h
+                    _routed, selected, indices, weights = moe_block(
+                        h, return_selected_details=True, token_mask=token_mask
+                    )
+                    prior = moe_workspace_states.get(i)
+                    if prior is None:
+                        prior = self.workspace_broadcast.init_state(
+                            h.shape[0], device=h.device, dtype=torch.float32
+                        )
+                    broadcast_delta, next_state = self.workspace_broadcast(
+                        selected.float() * moe_block.residual_scale,
+                        indices,
+                        weights,
+                        prior,
+                        selected_specialists_only=True,
+                        bypass_broadcast=bypass,
+                        shuffle_readback_across_batch=shuffle_readback,
+                    )
+                    moe_workspace_states[i] = next_state
+                    h = base + broadcast_delta.to(base.dtype)
+                    mod_context = broadcast_delta
+                    self.last_workspace_broadcast_diagnostics.update({
+                        f"block{i}_{key}": value
+                        for key, value in self.workspace_broadcast.last_diagnostics().items()
+                    })
+                elif i == ws_block and workspace is not None and getattr(workspace, "moe_feed", False):
                     moe_result = moe_block(h, return_selected_details=True, token_mask=token_mask)
                     h, _ex, _ix, _wt = cast(
                         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
@@ -749,7 +834,7 @@ class MambaBackboneParallel(nn.Module):
                     ).scatter_add_(2, _ix.long(), _wt.float())
                 else:
                     h = moe_block(h, token_mask=token_mask)
-            if i == ws_block:
+            if workspace is not None and i == ws_block:
                 delta, ws_state, aux = workspace(
                     h,
                     ws_state,
@@ -761,10 +846,20 @@ class MambaBackboneParallel(nn.Module):
                 if route_code is not None:
                     aux["route_code"] = route_code
                 h = h + delta.to(h.dtype)
-                if modulation_fn is not None:
+                mod_context = aux.get("readout", mod_context)
+                if modulation_fn is not None and not interlayer_modulation_refresh:
                     mod = modulation_fn(h, aux)
+            if (interlayer_modulation_refresh and modulation_fn is not None
+                    and i < len(self.blocks) - 1):
+                # Refresh controls from the current hidden state and the most
+                # recent workspace broadcast. This keeps modulation causal
+                # while making the global message, rather than a duplicate
+                # copy of the local hidden state, its workspace context.
+                mod = modulation_fn(h, {
+                    "readout": mod_context if mod_context is not None else h
+                })
         self.last_modulation_stats = mod_stats
-        return self.normalize_output(h), ws_state, aux
+        return self.normalize_output(h), ws_state, aux, moe_workspace_states
 
     def forward_sgr(
         self,

@@ -323,6 +323,10 @@ class SplitGraphDNC(nn.Module):
         workspace_key_dim: int = 64,
         workspace_scan_chunk: int = 32,
         workspace_write_topk: int = 0,
+        workspace_moe_broadcast_blocks: tuple[int, ...] = (),
+        workspace_moe_update_mode: str = "recurrent",
+        workspace_moe_compile_recurrence: bool = False,
+        workspace_moe_training_diagnostics: bool = False,
         workspace_readback_prediction_lambda: float = 0.0,
         workspace_read_before_write: bool = False,
         workspace_retrieval_lambda: float = 0.0,
@@ -337,6 +341,7 @@ class SplitGraphDNC(nn.Module):
         modulation_enabled: bool = False,
         modulation_targets: tuple = ("dt",),
         modulation_blocks: tuple = (3,),
+        modulation_interlayer_refresh: bool = False,
         modulation_source: str = "workspace",
         modulation_rank: int = 32,
         modulation_alphas: dict | None = None,
@@ -464,7 +469,12 @@ class SplitGraphDNC(nn.Module):
             raise ValueError("moe_placement must be 'all', 'backbone', or 'combiner'")
         if not self.dnc_enabled and moe_placement == "combiner":
             raise ValueError("MoE placement 'combiner' requires the DNC sequential combiner")
-        backbone_moe_enabled = moe_enabled and moe_placement in ("all", "backbone")
+        workspace_moe_broadcast_blocks = tuple(int(i) for i in workspace_moe_broadcast_blocks)
+        if any(i < 0 or i >= num_backbone_blocks for i in workspace_moe_broadcast_blocks):
+            raise ValueError("workspace MoE broadcast block index is outside the backbone")
+        backbone_moe_enabled = (
+            moe_enabled and moe_placement in ("all", "backbone")
+        ) or bool(workspace_moe_broadcast_blocks)
         combiner_moe_enabled = (
             self.dnc_enabled and moe_enabled and moe_placement in ("all", "combiner")
         )
@@ -615,6 +625,14 @@ class SplitGraphDNC(nn.Module):
             moe_load_balance_alpha=moe_load_balance_alpha,
             moe_residual_scale=moe_backbone_residual_scale,
             moe_block_isolation=moe_backbone_block_isolation,
+            moe_active_blocks=(workspace_moe_broadcast_blocks or None),
+            workspace_broadcast_blocks=workspace_moe_broadcast_blocks,
+            workspace_broadcast_update_mode=workspace_moe_update_mode,
+            workspace_broadcast_slots=(workspace_num_slots if workspace_moe_broadcast_blocks else 0),
+            workspace_broadcast_key_dim=workspace_key_dim,
+            workspace_broadcast_chunk=workspace_scan_chunk,
+            workspace_broadcast_compile_recurrence=workspace_moe_compile_recurrence,
+            workspace_broadcast_training_diagnostics=workspace_moe_training_diagnostics,
             activation_checkpointing=activation_checkpointing,
             device=device,
         )
@@ -940,12 +958,13 @@ class SplitGraphDNC(nn.Module):
             torch.random.set_rng_state(workspace_rng_state)
         self.workspace_adaptive: AdaptiveWorkspaceSkills | AdaptiveWorkspaceSkillsV2 | None = None
         self.workspace_block_index = int(workspace_block_index)
+        self.modulation_interlayer_refresh = bool(modulation_interlayer_refresh)
         self.parallel_workspace: ParallelWorkspace | None = None
         self.modulation_head = None
         self.eval_modulation_mode = "checkpoint"  # runtime only: checkpoint | off | shuffle
         self.eval_modulation_bypass_targets: set[str] = set()
-        if modulation_enabled and not workspace_parallel_dense:
-            raise ValueError("modulation requires workspace_parallel_dense")
+        if modulation_enabled and not (workspace_parallel_dense or workspace_moe_broadcast_blocks):
+            raise ValueError("modulation requires a parallel or MoE-broadcast workspace")
         if workspace_parallel_dense:
             if workspace_enabled or mamba_variant != "mamba1":
                 raise ValueError(
@@ -1012,6 +1031,31 @@ class SplitGraphDNC(nn.Module):
                     responsiveness_lambda=modulation_responsiveness_lambda,
                 )
                 torch.random.set_rng_state(_mod_rng)
+        if modulation_enabled and self.modulation_head is None:
+            if not self.modulation_interlayer_refresh:
+                raise ValueError(
+                    "MoE-broadcast modulation without the dense workspace requires "
+                    "modulation_interlayer_refresh=True"
+                )
+            from initium.workspace.modulation import ModulationHead
+
+            _mx = self.backbone.blocks[0].mixer
+            self.modulation_head = ModulationHead(
+                hidden_size,
+                _mx.d_inner,
+                _mx.d_state,
+                modulation_blocks,
+                modulation_targets,
+                source=modulation_source,
+                rank=modulation_rank,
+                alphas=modulation_alphas,
+                lam=modulation_lambda,
+                temporal_lam=modulation_temporal_lambda,
+                route_dim=(moe_num_experts if modulation_route_code else 0),
+                meta_responsiveness=modulation_meta_responsiveness,
+                responsiveness_max_log_gain=modulation_responsiveness_max_log_gain,
+                responsiveness_lambda=modulation_responsiveness_lambda,
+            )
         if workspace_adaptive_enabled or workspace_adaptive_v2_enabled:
             adaptive_rng_state = torch.random.get_rng_state()
             if workspace_adaptive_v2_enabled:
@@ -1084,9 +1128,13 @@ class SplitGraphDNC(nn.Module):
         if head is None or self.workspace_eval_bypass or self.eval_modulation_mode == "off":
             return None
         shuffle = self.eval_modulation_mode == "shuffle"
+        auxiliary_terms = []
 
         def fn(h, aux):
             mod = head(h, aux.get("readout"), valid_mask, aux.get("route_code"))
+            if head._aux is not None:
+                auxiliary_terms.append(head._aux)
+                head._aux = torch.stack(auxiliary_terms).mean()
             disabled_targets = self.eval_modulation_bypass_targets
             if disabled_targets:
                 mod = {
@@ -1738,20 +1786,26 @@ class SplitGraphDNC(nn.Module):
             prediction_features = features
             compute_prediction_error(features)
 
-        if self.parallel_workspace is not None:
+        moe_workspace_states = None
+        if self.parallel_workspace is not None or getattr(self.backbone, "workspace_broadcast", None) is not None:
             if start_step:
-                raise ValueError("parallel workspace does not support start_step>0")
+                raise ValueError("parallel workspace paths do not support start_step>0")
             ws_state = None
-            if isinstance(chx, dict) and not reset_experience:
+            if self.parallel_workspace is not None and isinstance(chx, dict) and not reset_experience:
                 ws_state = chx.get("_initium_workspace_state")
-            if ws_state is None:
+            if self.parallel_workspace is not None and ws_state is None:
                 ws_state = self.parallel_workspace.init_state(B, device=input.device)
+            if isinstance(chx, dict) and not reset_experience:
+                moe_workspace_states = chx.get("_initium_moe_workspace_states")
+            if moe_workspace_states is None:
+                moe_workspace_states = {}
             ws_valid = input_valid_mask if input_valid_mask is not None else input.ne(0).any(-1)
-            H, workspace_state, self._ws_aux = self.backbone.forward_with_parallel_workspace(
+            H, workspace_state, self._ws_aux, moe_workspace_states = self.backbone.forward_with_parallel_workspace(
                 input,
                 workspace=self.parallel_workspace,
                 ws_block=self.workspace_block_index,
                 ws_state=ws_state,
+                moe_workspace_states=moe_workspace_states,
                 token_mask=sequence_valid_mask,
                 input_token_ids=input_token_ids,
                 input_valid_mask=ws_valid,
@@ -1761,6 +1815,7 @@ class SplitGraphDNC(nn.Module):
                 mod_blocks=tuple(self.modulation_head.mod_blocks)
                 if self.modulation_head is not None
                 else (),
+                interlayer_modulation_refresh=self.modulation_interlayer_refresh,
             )
         elif self.workspace is not None:
             backbone_stages = (
@@ -2389,6 +2444,10 @@ class SplitGraphDNC(nn.Module):
                     chx["_initium_workspace_kv_state"] = workspace_kv_state
             elif self.parallel_workspace is not None:
                 chx = {"_initium_workspace_state": workspace_state}
+                if moe_workspace_states:
+                    chx["_initium_moe_workspace_states"] = moe_workspace_states
+            elif moe_workspace_states:
+                chx = {"_initium_moe_workspace_states": moe_workspace_states}
             else:
                 chx = None
             state = (

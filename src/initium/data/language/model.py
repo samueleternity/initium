@@ -53,6 +53,15 @@ class LanguageWorldModel(nn.Module):
             workspace_key_dim=architecture.workspace_key_dim,
             workspace_scan_chunk=architecture.workspace_scan_chunk,
             workspace_write_topk=architecture.workspace_write_topk,
+            workspace_moe_broadcast_blocks=architecture.workspace_moe_broadcast_blocks,
+            workspace_moe_update_mode=architecture.workspace_moe_update_mode,
+            workspace_moe_compile_recurrence=architecture.workspace_moe_compile_recurrence,
+            workspace_moe_training_diagnostics=architecture.workspace_moe_training_diagnostics,
+            moe_num_experts=architecture.workspace_moe_num_experts,
+            moe_top_k=architecture.workspace_moe_top_k,
+            moe_capacity_factor=architecture.workspace_moe_capacity_factor,
+            moe_load_balance_alpha=architecture.workspace_moe_load_balance_alpha,
+            moe_backbone_residual_scale=architecture.workspace_moe_residual_scale,
             workspace_readback_prediction_lambda=(
                 architecture.workspace_readback_prediction_lambda
             ),
@@ -67,6 +76,7 @@ class LanguageWorldModel(nn.Module):
             modulation_enabled=architecture.modulation,
             modulation_targets=architecture.modulation_targets,
             modulation_blocks=architecture.modulation_blocks,
+            modulation_interlayer_refresh=architecture.modulation_interlayer_refresh,
             modulation_source=architecture.modulation_source,
             modulation_rank=architecture.modulation_rank,
             modulation_alphas=architecture.modulation_alphas,
@@ -122,7 +132,16 @@ class LanguageWorldModel(nn.Module):
         # this point, so release those references before the next optimizer step.
         if hasattr(self.backbone, "_ws_aux"):
             self.backbone._ws_aux = {}
-        losses = [loss for loss in (modulation_loss, workspace_loss) if loss is not None]
+        moe_losses = []
+        parallel_backbone = getattr(self.backbone, "backbone", None)
+        for block in getattr(parallel_backbone, "moe_blocks", ()) or ():
+            pop_loss = getattr(block, "pop_aux_loss", None)
+            if callable(pop_loss):
+                loss = pop_loss()
+                if loss is not None:
+                    moe_losses.append(loss)
+        losses = [loss for loss in (modulation_loss, workspace_loss, *moe_losses)
+                  if loss is not None]
         return sum(losses[1:], losses[0]) if losses else None
 
 

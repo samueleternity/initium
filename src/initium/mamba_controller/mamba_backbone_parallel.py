@@ -463,6 +463,7 @@ class MambaBackboneParallel(nn.Module):
         workspace_broadcast_slots: int = 0,
         workspace_broadcast_key_dim: int = 64,
         workspace_broadcast_chunk: int = 32,
+        workspace_broadcast_write_topk: int = 2,
         workspace_broadcast_compile_recurrence: bool = False,
         workspace_broadcast_training_diagnostics: bool = False,
         activation_checkpointing: bool = False,
@@ -497,6 +498,7 @@ class MambaBackboneParallel(nn.Module):
                 workspace_broadcast_slots,
                 key_dim=workspace_broadcast_key_dim,
                 chunk=workspace_broadcast_chunk,
+                write_topk=workspace_broadcast_write_topk,
             )
         elif self.workspace_broadcast_blocks:
             self.workspace_broadcast = WorkspaceBroadcast(

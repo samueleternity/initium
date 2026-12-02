@@ -32,6 +32,7 @@ class LanguageWorldModel(nn.Module):
             raise ValueError("this language model assembly requires split-graph Mamba1")
         self.vocab_size = vocab_size
         self.pad_token_id = int(pad_token_id)
+        self.carry_chunks = 1
         self.backbone = SplitGraphDNC(
             input_size=vocab_size,
             hidden_size=hidden_size,
@@ -99,6 +100,72 @@ class LanguageWorldModel(nn.Module):
     def encode(self, token_ids: torch.Tensor, *, reset_state: bool = True):
         if token_ids.ndim != 2:
             raise ValueError("token ids must have shape (batch, time)")
+        requested_chunks = int(self.carry_chunks)
+        if requested_chunks < 1:
+            raise ValueError("carry_chunks must be positive")
+        # Objective streams can contain sequences shorter than the configured
+        # text window. Treat carry_chunks as a maximum and use as many chunks
+        # as fit while keeping each recurrent segment at least 64 tokens long.
+        chunks = min(requested_chunks, token_ids.size(1) // 64)
+        if chunks < 2:
+            chunks = 1
+        if chunks > 1:
+            if (getattr(self.backbone, "parallel_workspace", None) is None
+                    and getattr(getattr(self.backbone, "backbone", None), "workspace_broadcast", None)
+                    is None):
+                raise ValueError("carry_chunks > 1 requires an active workspace state to carry")
+            hiddens = []
+            workspace_aux_losses = []
+            workspace_diagnostics = []
+            moe_workspace_diagnostics = []
+            carry = None
+            state = None
+            for piece in token_ids.chunk(chunks, dim=1):
+                valid = piece.ne(self.pad_token_id)
+                time_major, state = self.backbone(
+                    piece,
+                    (carry, None, None),
+                    reset_experience=reset_state if carry is None else False,
+                    sequence_valid_mask=valid,
+                    prediction_valid_mask=valid,
+                )
+                carry = state[0]
+                if carry is None:
+                    raise RuntimeError("workspace state was not returned for chunk carry")
+                hiddens.append(time_major.transpose(0, 1))
+                workspace = getattr(self.backbone, "parallel_workspace", None)
+                if workspace is not None:
+                    aux_loss = workspace.pop_aux_loss()
+                    if aux_loss is not None:
+                        workspace_aux_losses.append(aux_loss)
+                    diagnostics = getattr(workspace, "last_diag", None)
+                    if diagnostics:
+                        workspace_diagnostics.append(dict(diagnostics))
+                parallel_backbone = getattr(self.backbone, "backbone", None)
+                moe_diagnostics = getattr(
+                    parallel_backbone, "last_workspace_broadcast_diagnostics", None
+                )
+                if moe_diagnostics:
+                    moe_workspace_diagnostics.append(dict(moe_diagnostics))
+            self._chunk_workspace_aux_loss = (
+                sum(workspace_aux_losses[1:], workspace_aux_losses[0])
+                / len(workspace_aux_losses)
+                if workspace_aux_losses else None
+            )
+            if workspace is not None and workspace_diagnostics:
+                keys = set.intersection(*(set(item) for item in workspace_diagnostics))
+                workspace.last_diag = {
+                    key: torch.stack([item[key] for item in workspace_diagnostics]).mean()
+                    for key in keys
+                }
+            if parallel_backbone is not None and moe_workspace_diagnostics:
+                keys = set.intersection(*(set(item) for item in moe_workspace_diagnostics))
+                parallel_backbone.last_workspace_broadcast_diagnostics = {
+                    key: torch.stack([item[key] for item in moe_workspace_diagnostics]).mean()
+                    for key in keys
+                }
+            return torch.cat(hiddens, dim=1), state
+        self._chunk_workspace_aux_loss = None
         valid = token_ids.ne(self.pad_token_id)
         time_major, state = self.backbone(
             token_ids,
@@ -107,8 +174,7 @@ class LanguageWorldModel(nn.Module):
             sequence_valid_mask=valid,
             prediction_valid_mask=valid,
         )
-        hidden = time_major.transpose(0, 1)
-        return hidden, state
+        return time_major.transpose(0, 1), state
 
     def forward(self, token_ids: torch.Tensor, *, reset_state: bool = True) -> LanguageModelOutput:
         hidden, state = self.encode(token_ids, reset_state=reset_state)
@@ -124,6 +190,13 @@ class LanguageWorldModel(nn.Module):
         modulation_loss = head.pop_aux_loss() if head is not None else None
         workspace = getattr(self.backbone, "parallel_workspace", None)
         workspace_loss = workspace.pop_aux_loss() if workspace is not None else None
+        chunk_workspace_loss = getattr(self, "_chunk_workspace_aux_loss", None)
+        self._chunk_workspace_aux_loss = None
+        if chunk_workspace_loss is not None:
+            workspace_loss = (
+                chunk_workspace_loss if workspace_loss is None
+                else (chunk_workspace_loss + workspace_loss) / 2
+            )
         if workspace is not None:
             workspace.last_retrieval_readout = None
             workspace.last_retrieval_hidden = None

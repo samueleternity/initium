@@ -34,6 +34,7 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
         *,
         key_dim: int = 64,
         chunk: int = 32,
+        write_topk: int = 2,
         diagnostics_enabled: bool = True,
     ):
         super().__init__()
@@ -44,6 +45,9 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
         self.num_slots = int(num_slots)
         self.key_dim = int(key_dim)
         self.chunk = int(chunk)
+        self.write_topk = int(write_topk)
+        if not 0 <= self.write_topk <= self.num_slots:
+            raise ValueError("parallel MoE workspace write_topk must be in [0,num_slots]")
         self.scale = key_dim ** -0.5
 
         self.slot_keys = nn.Parameter(torch.randn(num_slots, key_dim))
@@ -54,8 +58,10 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
         self.read_query = nn.Linear(d_model, key_dim, bias=False)
         self.read_value = nn.Linear(d_model, d_model, bias=False)
         self.read_gate = nn.Parameter(torch.zeros(()))
+        nn.init.constant_(self.read_gate, 4.0)
+        self.read_gate.requires_grad_(False)
         self.output = nn.Linear(d_model, d_model, bias=False)
-        nn.init.zeros_(self.output.weight)
+        nn.init.normal_(self.output.weight, std=0.02)
 
         self.register_buffer(
             "_scan_tril_mask", torch.ones(chunk, chunk, dtype=torch.bool).tril(),
@@ -112,8 +118,18 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
             slot_scores = torch.einsum("btkd,sd->btks", write_keys, self.slot_keys) * self.scale
             expert_slot_weights = slot_scores.softmax(dim=-1)
             slot_weights = (expert_slot_weights * normalized_routes.unsqueeze(-1)).sum(dim=2)
+            if self.write_topk:
+                # Apply competition after route-weighted expert aggregation so
+                # each token writes to at most K total slots, not K per expert.
+                top_values, top_indices = slot_weights.topk(self.write_topk, dim=-1)
+                slot_weights = torch.zeros_like(slot_weights).scatter(
+                    -1, top_indices, top_values
+                )
+                slot_weights = slot_weights / slot_weights.sum(
+                    dim=-1, keepdim=True
+                ).clamp_min(1e-8)
             update = torch.sigmoid(self.write_gate(pooled)) * slot_weights * route_mass
-            update = update.clamp(max=1.0 - 1e-3)
+            update = update.clamp(max=0.05)
             write_values = self.write_value(pooled)
             write_terms = update.unsqueeze(-1) * write_values.unsqueeze(2)
             memory_sequence = _affine_scan(
@@ -124,10 +140,13 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
                 self._scan_tril_mask,
             )
             next_state = memory_sequence[:, -1]
+            prior_sequence = torch.cat(
+                (state.float().unsqueeze(1), memory_sequence[:, :-1]), dim=1
+            )
             read_state = (
-                memory_sequence.roll(1, dims=0)
+                prior_sequence.roll(1, dims=0)
                 if shuffle_readback_across_batch and batch > 1
-                else memory_sequence
+                else prior_sequence
             )
             if shuffle_readback_across_batch and batch == 1 and self.num_slots > 1:
                 read_state = read_state.roll(1, dims=2)
@@ -135,7 +154,7 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
             read_queries = self.read_query(specialists)
             read_scores = torch.einsum("btkd,sd->btks", read_queries, self.read_keys) * self.scale
             read_weights = read_scores.softmax(dim=-1)
-            projected_values = self.read_value(read_state)
+            projected_values = self.read_value(torch.nn.functional.layer_norm(read_state, (self.d_model,)))
             readback = torch.einsum("btks,btsd->btkd", read_weights, projected_values)
             if bypass_broadcast:
                 routed_output = (specialists * weights.unsqueeze(-1)).sum(dim=2)
@@ -146,6 +165,7 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
                     (specialists * weights.unsqueeze(-1)).sum(dim=2)
                     + torch.sigmoid(self.read_gate)
                     * self.output((readback * weights.unsqueeze(-1)).sum(dim=2))
+                    * (specialists * weights.unsqueeze(-1)).sum(dim=2).detach().square().mean(-1, keepdim=True).sqrt()
                 )
 
             if self.diagnostics_enabled:

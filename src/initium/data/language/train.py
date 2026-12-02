@@ -90,6 +90,10 @@ def _parse_args():
     parser.add_argument("--tokenizer-path", type=str)
     parser.add_argument("--vocab-size", type=int)
     parser.add_argument("--max-sequence-tokens", type=int)
+    parser.add_argument(
+        "--carry-chunks", type=int, default=1,
+        help="maximum sequence chunks; only workspace state carries between chunks",
+    )
 
     # Split-graph Mamba1 knobs. The parallel dense workspace currently requires
     # this variant, so incompatible variants fail at argparse/config validation.
@@ -774,6 +778,7 @@ def _context_use_report(model, rows_by_batch, collator, device):
 def main():
     args = _parse_args()
     config = _apply_cli_overrides(LanguageRunConfig.load(args.config), args)
+    architecture = config.architecture
     for name in ("batch_size", "hidden_size", "learning_rate", "minimum_learning_rate",
                  "adam_beta1", "adam_beta2", "accum_steps",
                  "weight_decay", "warmup_steps", "evaluate_every", "evaluation_batches",
@@ -786,11 +791,15 @@ def main():
         args.context_diagnostic_batches = args.evaluation_batches
     if args.context_diagnostic_batches < 1:
         raise SystemExit("--context-diagnostic-batches must be positive")
+    if args.carry_chunks < 1:
+        raise SystemExit("--carry-chunks must be positive")
+    if args.carry_chunks > 1:
+        if not (architecture.workspace_parallel_dense or architecture.workspace_moe_broadcast_blocks):
+            raise SystemExit("--carry-chunks > 1 requires an active dense or MoE workspace")
     if args.evaluation_log_every is None:
         args.evaluation_log_every = args.evaluate_every
     if args.evaluation_log_every < 1 or args.evaluation_log_every % args.evaluate_every:
         raise SystemExit("--evaluation-log-every must be a positive multiple of --evaluate-every")
-    architecture = config.architecture
     random.seed(config.seed)
     torch.manual_seed(config.seed)
     if torch.cuda.is_available():
@@ -865,6 +874,7 @@ def main():
         vocab_size, hidden_size=config.hidden_size, architecture=architecture,
         pad_token_id=tokenizer.token_to_id("<pad>"),
     ).to(device=device, dtype=torch.float32)
+    model.carry_chunks = args.carry_chunks
     if architecture.workspace_moe_compile_recurrence:
         workspace_broadcast = getattr(model.backbone.backbone, "workspace_broadcast", None)
         if workspace_broadcast is None:
@@ -934,6 +944,7 @@ def main():
         "evaluate_every": args.evaluate_every,
         "evaluation_batches": args.evaluation_batches,
         "device": str(device),
+        "carry_chunks": args.carry_chunks,
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
     diagnostics_path = args.output_dir / "diagnostics.jsonl"

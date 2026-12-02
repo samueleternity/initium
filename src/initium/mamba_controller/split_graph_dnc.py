@@ -631,6 +631,7 @@ class SplitGraphDNC(nn.Module):
             workspace_broadcast_slots=(workspace_num_slots if workspace_moe_broadcast_blocks else 0),
             workspace_broadcast_key_dim=workspace_key_dim,
             workspace_broadcast_chunk=workspace_scan_chunk,
+            workspace_broadcast_write_topk=workspace_write_topk,
             workspace_broadcast_compile_recurrence=workspace_moe_compile_recurrence,
             workspace_broadcast_training_diagnostics=workspace_moe_training_diagnostics,
             activation_checkpointing=activation_checkpointing,

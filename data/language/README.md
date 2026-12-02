@@ -162,6 +162,9 @@ be accumulated across independently backpropagated microbatches with
 `--accum-steps`; `--adam-beta1` and `--adam-beta2` control AdamW's moments.
 The language config defaults to beta2 0.95 and sparse workspace writes to the
 two strongest slots (`--workspace-write-topk 0` restores dense soft writes).
+The same `--workspace-write-topk` setting also sparsifies slot selection in
+the `parallel_affine` MoE broadcast writer; a value of 2 lets each routed
+specialist write to its two highest-scoring slots.
 Run
 `initium-train-language --help` for the full list. Overrides are validated and
 stored in `resolved_config.json`. Training-affecting changes produce a different
@@ -221,6 +224,22 @@ previous slot contents. It can use more activation memory than the recurrent
 mode because prefix states are available at every token. Treat it as a
 separate architecture experiment and compare loss, workspace bypass/shuffle
 deltas, routing health, and peak VRAM against the recurrent baseline.
+
+To test whether the workspace acts as a global channel between otherwise
+independent Mamba sequence chunks, set `--carry-chunks N` (default 1 keeps the
+ordinary full-sequence call). For example, with 1,024-token sequences,
+`--carry-chunks 4` runs four 256-token chunks and carries only the workspace
+state between them; the Mamba sequence state is restarted for each chunk.
+This makes cross-chunk information depend on workspace access and is an
+architecture experiment, not a speed-only optimization. Chunking can change
+throughput and activation memory. The requested count is a maximum: shorter
+objective batches use the largest number of chunks that keeps each chunk at
+least 64 tokens, and batches under 128 tokens run as one chunk.
+Readback and retrieval auxiliary losses are computed per chunk and averaged;
+workspace diagnostics are averaged over chunks. Use the same model/data/run
+settings for a `--carry-chunks 1` control, and start in a fresh output folder
+because the setting is recorded in the resolved config and checkpoint
+fingerprint.
 
 Optional `--mod-interlayer-refresh` recalculates the modulation decision from
 each layer's post-broadcast hidden state for the next configured layer. For a

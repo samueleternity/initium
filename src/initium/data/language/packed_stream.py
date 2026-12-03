@@ -12,7 +12,7 @@ class PackedTokenBatchStream:
     """Memory-map a packed split and sample causal windows without JSON decoding."""
 
     def __init__(self, path, *, token_count: int, batch_size: int, sequence_length: int,
-                 seed: int, state=None):
+                 seed: int, state=None, eos_id: int | None = None):
         self.path = Path(path)
         self.token_count = int(token_count)
         self.batch_size = int(batch_size)
@@ -31,12 +31,27 @@ class PackedTokenBatchStream:
         if state is not None:
             self.rng.setstate(state["rng_state"])
         self.windows_sampled = int((state or {}).get("windows_sampled", 0))
-
+        self.eos_id = eos_id
+        
+    def _doc_start(self, max_start):
+        """Start of a document that fills the whole window (no EOS inside); falls back to random."""
+        length = self.sequence_length
+        for _ in range(64):
+            probe = self.rng.randint(0, max_start)
+            hits = np.flatnonzero(self.tokens[probe:probe + 4096] == self.eos_id)
+            if not hits.size:
+                continue
+            start = probe + int(hits[0]) + 1
+            if start <= max_start and not (self.tokens[start:start + length] == self.eos_id).any():
+                return start
+        return self.rng.randint(0, max_start)
+    
     def next_batch(self):
         max_start = self.token_count - self.sequence_length
         sequences = []
         for _ in range(self.batch_size):
-            start = self.rng.randint(0, max_start)
+            start = (self._doc_start(max_start) if self.eos_id is not None
+                     else self.rng.randint(0, max_start))
             end = start + self.sequence_length
             sequences.append(self.tokens[start:end].astype(np.int64, copy=True).tolist())
         self.windows_sampled += self.batch_size

@@ -74,6 +74,10 @@ class LanguageWorldModel(nn.Module):
             workspace_retrieval_queries=architecture.workspace_retrieval_queries,
             workspace_retrieval_negatives=architecture.workspace_retrieval_negatives,
             workspace_retrieval_temperature=architecture.workspace_retrieval_temperature,
+            workspace_ignition=architecture.workspace_ignition,
+            workspace_ignition_rate=architecture.workspace_ignition_rate,
+            workspace_ignition_lambda=architecture.workspace_ignition_lambda,
+            workspace_broadcast_blocks=architecture.workspace_broadcast_blocks,
             modulation_enabled=architecture.modulation,
             modulation_targets=architecture.modulation_targets,
             modulation_blocks=architecture.modulation_blocks,
@@ -117,6 +121,8 @@ class LanguageWorldModel(nn.Module):
             hiddens = []
             workspace_aux_losses = []
             workspace_diagnostics = []
+            workspace_retrieval_readouts = []
+            workspace_retrieval_hiddens = []
             moe_workspace_diagnostics = []
             carry = None
             state = None
@@ -135,6 +141,10 @@ class LanguageWorldModel(nn.Module):
                 hiddens.append(time_major.transpose(0, 1))
                 workspace = getattr(self.backbone, "parallel_workspace", None)
                 if workspace is not None:
+                    if workspace.last_retrieval_readout is not None:
+                        workspace_retrieval_readouts.append(workspace.last_retrieval_readout)
+                    if workspace.last_retrieval_hidden is not None:
+                        workspace_retrieval_hiddens.append(workspace.last_retrieval_hidden)
                     aux_loss = workspace.pop_aux_loss()
                     if aux_loss is not None:
                         workspace_aux_losses.append(aux_loss)
@@ -152,6 +162,17 @@ class LanguageWorldModel(nn.Module):
                 / len(workspace_aux_losses)
                 if workspace_aux_losses else None
             )
+            if workspace is not None:
+                workspace.last_retrieval_readout = (
+                    torch.cat(workspace_retrieval_readouts, dim=1)
+                    if len(workspace_retrieval_readouts) == chunks
+                    else None
+                )
+                workspace.last_retrieval_hidden = (
+                    torch.cat(workspace_retrieval_hiddens, dim=1)
+                    if len(workspace_retrieval_hiddens) == chunks
+                    else None
+                )
             if workspace is not None and workspace_diagnostics:
                 keys = set.intersection(*(set(item) for item in workspace_diagnostics))
                 workspace.last_diag = {

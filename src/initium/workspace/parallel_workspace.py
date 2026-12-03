@@ -57,6 +57,10 @@ class ParallelWorkspace(nn.Module):
         retrieval_queries: int = 8,
         retrieval_negatives: int = 31,
         retrieval_temperature: float = 0.1,
+        ignition: bool = False,
+        ignition_rate: float = 0.1,
+        ignition_lambda: float = 0.1,
+        broadcast_blocks: tuple = (),
     ):
         super().__init__()
         if min(d_model, num_slots, key_dim, chunk) < 1:
@@ -77,6 +81,17 @@ class ParallelWorkspace(nn.Module):
             raise ValueError("retrieval temperature must be finite and positive")
         self.d_model, self.num_slots, self.key_dim, self.chunk = d_model, num_slots, key_dim, chunk
         self.write_topk = int(write_topk)
+        self.ignition = bool(ignition)
+        self.ignition_rate = float(ignition_rate)
+        self.ignition_lambda = float(ignition_lambda)
+        self.Ws = nn.Linear(d_model, 1) if self.ignition else None
+        self.broadcast_blocks = tuple(int(b) for b in broadcast_blocks)
+        _nb = len(self.broadcast_blocks)
+        self.bc_Wq = nn.ModuleList(nn.Linear(d_model, key_dim) for _ in range(_nb))
+        self.bc_Wo = nn.ModuleList(nn.Linear(d_model, d_model) for _ in range(_nb))
+        for _m in self.bc_Wo:
+            nn.init.zeros_(_m.weight)
+            nn.init.zeros_(_m.bias)
         self.scale = key_dim**-0.5
         # This mask is invariant across batches and steps. A non-persistent
         # buffer follows .to(device) without changing checkpoint state dicts.
@@ -138,12 +153,20 @@ class ParallelWorkspace(nn.Module):
     def init_state(self, batch: int, device=None) -> torch.Tensor:
         return torch.zeros(batch, self.num_slots, self.d_model, device=device, dtype=torch.float32)
 
+    def broadcast_read(self, k, h, slots, bypass=False):
+        """Block-k reader over the shared slot trajectory (B,T,S,D)."""
+        if bypass:
+            return torch.zeros_like(h)
+        with torch.autocast(device_type=h.device.type, enabled=False):
+            alpha = (self.bc_Wq[k](h.float()) @ self.read_keys.t() * self.scale).softmax(-1)
+            return self.bc_Wo[k](torch.einsum("bts,btsd->btd", alpha, slots))
+
     def forward(self, h, state, valid_mask=None, bypass=False, shuffle_readback=False, routed=None):
         self._aux_loss = None
         self.last_retrieval_readout = None
         self.last_retrieval_hidden = None
         seg = 128
-        if torch.is_grad_enabled() or h.shape[1] <= seg:
+        if torch.is_grad_enabled() or h.shape[1] <= seg or self.broadcast_blocks:
             result = self._forward_seg(h, state, valid_mask, bypass, shuffle_readback, routed)
             self.last_retrieval_readout = result[2].get("retrieval_readout")
             self.last_retrieval_hidden = result[2].get("retrieval_hidden")
@@ -203,6 +226,9 @@ class ParallelWorkspace(nn.Module):
             )
             if retrieval_loss is not None:
                 self.last_diag["retrieval_loss"] = retrieval_loss.detach()
+                if self.Ws is not None:
+                    self.last_diag["ignition_rate"] = masked_mean(gate.detach().round())
+                    self.last_diag["ignition_salience"] = masked_mean(sal.detach())
         aux = {"readout": full_readout} if full_readout is not None else {}
         if self.last_retrieval_readout is not None:
             aux["retrieval_readout"] = self.last_retrieval_readout
@@ -377,6 +403,10 @@ class ParallelWorkspace(nn.Module):
                 w = torch.zeros_like(w).scatter(-1, indices, values)
                 w = w / w.sum(-1, keepdim=True).clamp_min(torch.finfo(w.dtype).tiny)
             u = (torch.sigmoid(self.Wu(h)) * w).clamp(max=1.0 - 1e-3)
+            if self.Ws is not None:
+                sal = torch.sigmoid(self.Ws(h).squeeze(-1))
+                gate = (sal > 0.5).to(sal.dtype) + sal - sal.detach()
+                u = u * gate.unsqueeze(-1)
             if valid_mask is not None:  # padding never writes
                 u = u * valid_mask.unsqueeze(-1).to(u.dtype)
             c = _affine_scan(
@@ -444,6 +474,13 @@ class ParallelWorkspace(nn.Module):
                 )
                 if retrieval_loss is not None:
                     auxiliary_terms.append(self.retrieval_lambda * retrieval_loss)
+            if self.training and self.Ws is not None:
+                _m = (torch.ones(h.shape[:2], device=h.device) if valid_mask is None
+                      else valid_mask.float())
+                _rate = (sal * _m).sum() / _m.sum().clamp_min(1.0)
+                auxiliary_terms.append(
+                    self.ignition_lambda * (_rate - self.ignition_rate).square()
+                )
             self._aux_loss = (
                 sum(auxiliary_terms[1:], auxiliary_terms[0]) if auxiliary_terms else None
             )
@@ -517,6 +554,8 @@ class ParallelWorkspace(nn.Module):
             "readout": r,
             "retrieval_readout": retrieval_readout,
             "retrieval_hidden": h,
+            **({"slots": cr_before_write if self.read_before_write else cr_after_write}
+               if self.broadcast_blocks else {}),
         }
         if torch.is_grad_enabled():
             si = w.argmax(-1)

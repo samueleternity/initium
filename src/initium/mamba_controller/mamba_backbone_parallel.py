@@ -785,6 +785,11 @@ class MambaBackboneParallel(nn.Module):
                 not self.training or self.workspace_broadcast_training_diagnostics
             )
         for i, block in enumerate(self.blocks):
+            if (workspace is not None and i in workspace.broadcast_blocks
+                    and aux.get("slots") is not None):
+                h = h + workspace.broadcast_read(
+                    workspace.broadcast_blocks.index(i), h, aux["slots"], bypass=bypass
+                ).to(h.dtype)
             if mod is not None and i in mod_blocks:
                 parallel_block = cast(_ParallelBlock, block)
                 h, st = parallel_block.forward_modulated(h, mod[i])

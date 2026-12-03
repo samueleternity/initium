@@ -63,6 +63,10 @@ class ArchitectureConfig:
     workspace_retrieval_queries: int = 8
     workspace_retrieval_negatives: int = 31
     workspace_retrieval_temperature: float = 0.1
+    workspace_ignition: bool = False
+    workspace_ignition_rate: float = 0.1
+    workspace_ignition_lambda: float = 0.1
+    workspace_broadcast_blocks: tuple[int, ...] = ()
     modulation: bool = True
     modulation_targets: tuple[str, ...] = ("dt",)
     modulation_blocks: tuple[int, ...] = (3,)
@@ -147,6 +151,12 @@ class ArchitectureConfig:
                 or not math.isfinite(self.workspace_retrieval_temperature)
                 or self.workspace_retrieval_temperature <= 0):
             raise ValueError("invalid workspace retrieval objective settings")
+        if (any(b <= self.workspace_block_index or b >= self.split_graph_num_blocks
+                for b in self.workspace_broadcast_blocks)
+                or not 0.0 < self.workspace_ignition_rate < 1.0
+                or self.workspace_ignition_lambda < 0
+                or (self.workspace_broadcast_blocks and not self.workspace_parallel_dense)):
+            raise ValueError("invalid workspace ignition/broadcast settings")
         if self.memory_type != "none":
             raise ValueError("the selected parallel dense workspace requires memory_type='none'")
         if not self.workspace_token_id_input:
@@ -293,7 +303,8 @@ class LanguageRunConfig:
         weights = LossWeights(**raw.pop("loss_weights", {}))
         architecture_raw = raw.pop("architecture", {})
         for key in ("neuromod_combine", "neuromod_groups", "modulation_targets",
-                    "modulation_blocks", "workspace_moe_broadcast_blocks"):
+                    "modulation_blocks", "workspace_moe_broadcast_blocks",
+                    "workspace_broadcast_blocks"):
             if key in architecture_raw:
                 architecture_raw[key] = tuple(architecture_raw[key])
         architecture = ArchitectureConfig(**architecture_raw)

@@ -90,6 +90,10 @@ def _parse_args():
     parser.add_argument("--tokenizer-path", type=str)
     parser.add_argument("--vocab-size", type=int)
     parser.add_argument("--max-sequence-tokens", type=int)
+    parser.add_argument("--workspace-null", action="store_true",
+                        help="train with workspace readout forced to zero (matched null control)")
+    parser.add_argument("--single-doc-windows", action="store_true",
+                        help="sample text windows that lie inside a single document")
     parser.add_argument(
         "--carry-chunks", type=int, default=1,
         help="maximum sequence chunks; only workspace state carries between chunks",
@@ -145,11 +149,21 @@ def _parse_args():
     parser.add_argument("--workspace-retrieval-negatives", type=int,
                         help="number of prior hidden-state negatives per retrieval query")
     parser.add_argument("--workspace-retrieval-temperature", type=float)
+    parser.add_argument("--workspace-ignition", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--workspace-ignition-rate", type=float)
+    parser.add_argument("--workspace-ignition-lambda", type=float)
+    parser.add_argument("--workspace-broadcast-blocks", nargs="+", type=int)
     parser.add_argument("--workspace-kv-retrieval-weight", type=float,
                         help="contrastive readback-to-value loss weight for explicit synthetic key/value examples")
     parser.add_argument("--workspace-kv-dependency-diagnostics",
                         action=argparse.BooleanOptionalAction, default=True,
                         help="evaluate synthetic key/value answer/retrieval with full, bypassed, and shuffled workspace readback")
+    parser.add_argument("--workspace-kv-test-examples", type=int,
+                        help="exact number of held-out KV examples scored after training; defaults to evaluation-batches × batch-size")
+    parser.add_argument("--workspace-kv-train-diagnostics", action="store_true",
+                        help="also score a fixed subset of KV training examples after training (for overfit sanity checks)")
+    parser.add_argument("--workspace-kv-train-examples", type=int, default=128,
+                        help="number of KV training examples to score when --workspace-kv-train-diagnostics is enabled")
 
     parser.add_argument("--modulation", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--mod-targets", nargs="+", choices=("dt", "a", "B", "C", "D"))
@@ -209,9 +223,33 @@ def _batches(paths, batch_size, seed, state=None, split="train"):
     return JsonlBatchStream(paths, batch_size=batch_size, seed=seed, state=state, split=split)
 
 
-def _text_batches(path, token_count, batch_size, sequence_length, seed, state=None):
+def _fixed_example_batches(stream, example_count: int):
+    """Take exactly ``example_count`` rows without changing the stream cursor."""
+    if example_count < 1:
+        raise ValueError("fixed evaluation example count must be positive")
+    available = getattr(stream, "split_row_count", None)
+    if available is not None and example_count > available:
+        raise ValueError(
+            f"requested {example_count} fixed examples, but split contains only {available}"
+        )
+    state = stream.state_dict()
+    batches = []
+    remaining = example_count
+    try:
+        while remaining:
+            rows = stream.next_batch()
+            take = min(remaining, len(rows))
+            batches.append(rows[:take])
+            remaining -= take
+    finally:
+        stream.load_state_dict(state)
+    return batches
+
+
+def _text_batches(path, token_count, batch_size, sequence_length, seed, state=None, eos_id=None):
     return PackedTokenBatchStream(path, token_count=token_count, batch_size=batch_size,
-                                  sequence_length=sequence_length, seed=seed, state=state)
+                                  sequence_length=sequence_length, seed=seed, state=state,
+                                  eos_id=eos_id)
 
 
 def _optimizer_groups(model, weight_decay, modulation_lr_scale=1.0):
@@ -262,6 +300,9 @@ def _apply_cli_overrides(config, args):
         "workspace_retrieval_queries": "workspace_retrieval_queries",
         "workspace_retrieval_negatives": "workspace_retrieval_negatives",
         "workspace_retrieval_temperature": "workspace_retrieval_temperature",
+        "workspace_ignition": "workspace_ignition",
+        "workspace_ignition_rate": "workspace_ignition_rate",
+        "workspace_ignition_lambda": "workspace_ignition_lambda",
         "modulation": "modulation",
         "mod_interlayer_refresh": "modulation_interlayer_refresh",
         "mod_source": "modulation_source",
@@ -330,6 +371,8 @@ def _apply_cli_overrides(config, args):
         arch_values["modulation_blocks"] = tuple(args.mod_blocks)
     if args.workspace_moe_broadcast_blocks is not None:
         arch_values["workspace_moe_broadcast_blocks"] = tuple(args.workspace_moe_broadcast_blocks)
+    if args.workspace_broadcast_blocks is not None:
+        arch_values["workspace_broadcast_blocks"] = tuple(args.workspace_broadcast_blocks)
     alpha_fields = {"dt": args.mod_alpha_dt, "a": args.mod_alpha_a, "B": args.mod_alpha_B,
                     "C": args.mod_alpha_C, "D": args.mod_alpha_D}
     if any(value is not None for value in alpha_fields.values()):
@@ -584,11 +627,17 @@ def _evaluate_workspace_kv_dependency(
     old_shuffle = backbone.workspace_eval_shuffle_readback
     was_training = model.training
     values = {}
+    # A null-control checkpoint must stay null during evaluation. In
+    # particular, do not switch its workspace back on for the condition named
+    # "full"; that condition means its trained, bypassed behavior.
+    conditions = (
+        ("full", old_bypass, False),
+        ("bypass", True, False),
+        ("shuffle", old_bypass, not old_bypass),
+    )
     try:
         model.eval()
-        for label, bypass, shuffle in (
-            ("full", False, False), ("bypass", True, False), ("shuffle", False, True),
-        ):
+        for label, bypass, shuffle in conditions:
             backbone.workspace_eval_bypass = bypass
             backbone.workspace_eval_shuffle_readback = shuffle
             reports = []
@@ -791,6 +840,10 @@ def main():
         args.context_diagnostic_batches = args.evaluation_batches
     if args.context_diagnostic_batches < 1:
         raise SystemExit("--context-diagnostic-batches must be positive")
+    if args.workspace_kv_test_examples is not None and args.workspace_kv_test_examples < 1:
+        raise SystemExit("--workspace-kv-test-examples must be positive")
+    if args.workspace_kv_train_examples < 1:
+        raise SystemExit("--workspace-kv-train-examples must be positive")
     if args.carry_chunks < 1:
         raise SystemExit("--carry-chunks must be positive")
     if args.carry_chunks > 1:
@@ -843,6 +896,7 @@ def main():
         raise SystemExit(f"config vocab_size={config.vocab_size} but tokenizer has {vocab_size}")
     collator = LanguageCollator(tokenizer, max_length=config.max_sequence_tokens)
     collator.workspace_kv_retrieval_weight = config.workspace_kv_retrieval_weight
+    eos_id = collator.eos_id if args.single_doc_windows else None
 
     sources = {"text": train_shards}
     world_root = args.world_data_dir.resolve() if args.world_data_dir else None
@@ -875,6 +929,7 @@ def main():
         pad_token_id=tokenizer.token_to_id("<pad>"),
     ).to(device=device, dtype=torch.float32)
     model.carry_chunks = args.carry_chunks
+    model.backbone.workspace_eval_bypass = args.workspace_null
     if architecture.workspace_moe_compile_recurrence:
         workspace_broadcast = getattr(model.backbone.backbone, "workspace_broadcast", None)
         if workspace_broadcast is None:
@@ -944,7 +999,9 @@ def main():
         "evaluate_every": args.evaluate_every,
         "evaluation_batches": args.evaluation_batches,
         "device": str(device),
+        "workspace_null": args.workspace_null,
         "carry_chunks": args.carry_chunks,
+        "single_doc_windows": args.single_doc_windows,
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
     diagnostics_path = args.output_dir / "diagnostics.jsonl"
@@ -990,6 +1047,7 @@ def main():
             streams[name] = _text_batches(
                 paths[0], int(text_token_counts["train_tokens"]), args.batch_size,
                 config.max_sequence_tokens, config.seed + i * 37, saved_data_state.get(name),
+                eos_id=eos_id,
             )
         else:
             streams[name] = _batches(paths, args.batch_size, config.seed + i * 37,
@@ -1010,6 +1068,7 @@ def main():
                 validation_paths[name][0], int(text_token_counts["validation_tokens"]),
                 args.batch_size, config.max_sequence_tokens, config.seed + 909 + i * 41,
                 saved_data_state.get("validation_text"),
+                eos_id=eos_id,
             )
         else:
             validation_streams[name] = _batches(
@@ -1261,7 +1320,12 @@ def main():
         test_stream = _batches(
             [workspace_kv_test_path], args.batch_size, config.seed + 20_261, split="test"
         )
-        test_rows = [test_stream.next_batch() for _ in range(args.evaluation_batches)]
+        test_example_count = (
+            args.workspace_kv_test_examples
+            if args.workspace_kv_test_examples is not None
+            else args.evaluation_batches * args.batch_size
+        )
+        test_rows = _fixed_example_batches(test_stream, test_example_count)
         test_metrics = _evaluate_workspace_kv_dependency(
             model, test_rows, collator, tokenizer, device
         )
@@ -1270,6 +1334,22 @@ def main():
         test_path = args.output_dir / "workspace_kv_test_metrics.json"
         test_path.write_text(json.dumps(test_metrics, indent=2) + "\n", encoding="utf-8")
         print(f"workspace key/value held-out test={json.dumps(test_metrics, sort_keys=True)}",
+              flush=True)
+    if (args.workspace_kv_train_diagnostics and workspace_kv_root is not None
+            and config.loss_weights.workspace_kv > 0):
+        train_stream = _batches(
+            [workspace_kv_root / "train.jsonl.gz"], args.batch_size,
+            config.seed + 20_262, split="train",
+        )
+        train_rows = _fixed_example_batches(train_stream, args.workspace_kv_train_examples)
+        train_metrics = _evaluate_workspace_kv_dependency(
+            model, train_rows, collator, tokenizer, device
+        )
+        train_metrics["step"] = trainer.step_index
+        train_metrics["examples"] = sum(len(rows) for rows in train_rows)
+        train_path = args.output_dir / "workspace_kv_train_metrics.json"
+        train_path.write_text(json.dumps(train_metrics, indent=2) + "\n", encoding="utf-8")
+        print(f"workspace key/value train sanity={json.dumps(train_metrics, sort_keys=True)}",
               flush=True)
 
 

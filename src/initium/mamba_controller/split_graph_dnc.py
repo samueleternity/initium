@@ -337,6 +337,10 @@ class SplitGraphDNC(nn.Module):
         workspace_retrieval_negatives: int = 31,
         workspace_retrieval_temperature: float = 0.1,
         workspace_parallel_moe_feed: bool = False,
+        workspace_ignition: bool = False,
+        workspace_ignition_rate: float = 0.1,
+        workspace_ignition_lambda: float = 0.1,
+        workspace_broadcast_blocks: tuple = (),
         modulation_route_code: bool = False,
         modulation_enabled: bool = False,
         modulation_targets: tuple = ("dt",),
@@ -1001,6 +1005,10 @@ class SplitGraphDNC(nn.Module):
                 retrieval_queries=workspace_retrieval_queries,
                 retrieval_negatives=workspace_retrieval_negatives,
                 retrieval_temperature=workspace_retrieval_temperature,
+                ignition=workspace_ignition,
+                ignition_rate=workspace_ignition_rate,
+                ignition_lambda=workspace_ignition_lambda,
+                broadcast_blocks=tuple(workspace_broadcast_blocks),
             )
             torch.random.set_rng_state(_pw_rng)
             if modulation_enabled:

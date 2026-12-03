@@ -94,14 +94,41 @@ class LanguageCollator:
         return {"input_ids": ids, "attention_mask": masks, "labels": labels}
 
     def workspace_key_value(self, rows):
-        """Collate explicit delayed key/value recall examples and answer-only labels."""
-        sequences = [list(row["input_ids"]) for row in rows]
-        if any(len(sequence) > self.max_length for sequence in sequences):
-            raise ValueError("workspace key/value sequence exceeds max_sequence_tokens")
+        """Collate KV examples, shortening filler while keeping each task intact."""
+        sequences, query_positions, answer_positions = [], [], []
+        for row in rows:
+            sequence = list(row["input_ids"])
+            query_position = int(row["query_position"])
+            answer_position = int(row["answer_position"])
+            value_positions = [int(position) for position in row["value_positions"]]
+            if len(sequence) > self.max_length:
+                if (not value_positions or not 0 < query_position < len(sequence)
+                        or not query_position <= answer_position < len(sequence)):
+                    raise ValueError("workspace key/value row has invalid task positions")
+                prefix_end = max(value_positions) + 1
+                tail_start = query_position - 1  # preserve <user>, cue, answer, and turn end
+                if tail_start < prefix_end:
+                    raise ValueError("workspace key/value bindings overlap the query")
+                suffix = sequence[tail_start:]
+                filler_budget = self.max_length - prefix_end - len(suffix)
+                if filler_budget < 0:
+                    raise ValueError(
+                        "workspace key/value bindings and answer exceed max_sequence_tokens"
+                    )
+                filler = sequence[prefix_end:tail_start]
+                kept_filler = filler[:filler_budget]
+                removed = len(filler) - len(kept_filler)
+                sequence = sequence[:prefix_end] + kept_filler + suffix
+                query_position -= removed
+                answer_position -= removed
+            sequences.append(sequence)
+            query_positions.append(query_position)
+            answer_positions.append(answer_position)
+
         ids, mask = _pad(sequences, pad_id=self.pad_id)
         labels = torch.full_like(ids, -100)
         for batch_index, row in enumerate(rows):
-            answer_position = int(row["answer_position"])
+            answer_position = answer_positions[batch_index]
             if not 0 < answer_position < len(sequences[batch_index]):
                 raise ValueError("workspace key/value answer position must follow its query")
             labels[batch_index, answer_position] = int(row["answer_token_id"])
@@ -112,9 +139,9 @@ class LanguageCollator:
             "input_ids": ids,
             "attention_mask": mask,
             "labels": labels,
-            "query_positions": torch.tensor([row["query_position"] for row in rows], dtype=torch.long),
+            "query_positions": torch.tensor(query_positions, dtype=torch.long),
             "value_positions": torch.tensor([row["value_positions"] for row in rows], dtype=torch.long),
             "target_indices": torch.tensor([row["target_index"] for row in rows], dtype=torch.long),
-            "answer_positions": torch.tensor([row["answer_position"] for row in rows], dtype=torch.long),
+            "answer_positions": torch.tensor(answer_positions, dtype=torch.long),
             "answer_token_ids": torch.tensor([row["answer_token_id"] for row in rows], dtype=torch.long),
         }

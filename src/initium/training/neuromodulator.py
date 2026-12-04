@@ -21,11 +21,16 @@ class Neuromodulator:
         ema_slow: float = 0.99,
         update_every: int = 50,
         slew: float = 0.05,
+        clipped_rate_threshold: float = 0.95,
         mode: str = "off",
         seed: int = 0,
     ):
-        if r < 1.0 or update_every < 1 or not 0.0 <= slew:
-            raise ValueError("range must be >= 1, update_every >= 1, and slew >= 0")
+        if (r < 1.0 or update_every < 1 or not 0.0 <= slew
+                or not 0.0 <= clipped_rate_threshold <= 1.0):
+            raise ValueError(
+                "range must be >= 1, update_every >= 1, slew nonnegative, "
+                "and clipped-rate threshold in [0, 1]"
+            )
         if mode not in {
             "off",
             "lr",
@@ -42,6 +47,10 @@ class Neuromodulator:
         self.ema_slow_decay = float(ema_slow)
         self.update_every = int(update_every)
         self.slew = float(slew)
+        # Gradient clipping can be an intentional, nearly-every-step part of
+        # training. Treat it as an instability signal only when its observed
+        # rate exceeds this explicit threshold.
+        self.clipped_rate_threshold = float(clipped_rate_threshold)
         self.mode = mode
         self.mult = {group: 1.0 for group in self.groups}
         self.loss_fast: float | None = None
@@ -98,7 +107,8 @@ class Neuromodulator:
         progress = (self.loss_slow - self.loss_fast) / max(abs(self.loss_slow), 1e-8)
         unstable = (
             self.gn_slow is not None and self.gn_slow > 0 and self.gn_ema > 2.0 * self.gn_slow
-        ) or (self.clipped_ema is not None and self.clipped_ema > 0.2)
+        ) or (self.clipped_ema is not None
+              and self.clipped_ema > self.clipped_rate_threshold)
         if unstable:
             return 1.0 / self.r
         if progress < 0.005:
@@ -161,6 +171,7 @@ class Neuromodulator:
             "loss_observations": self.loss_observations,
             "gn_ema": self.gn_ema,
             "clipped_ema": self.clipped_ema,
+            "clipped_rate_threshold": self.clipped_rate_threshold,
             "pred_error_ema": self.pred_error_ema,
             "pred_error_var": getattr(self, "pred_error_var", None),
         }
@@ -174,6 +185,7 @@ class Neuromodulator:
             "update_every": self.update_every,
             "slew": self.slew,
             "mode": self.mode,
+            "clipped_rate_threshold": self.clipped_rate_threshold,
             "mult": dict(self.mult),
             "loss_fast": self.loss_fast,
             "loss_slow": self.loss_slow,
@@ -197,6 +209,7 @@ class Neuromodulator:
             "gn_ema",
             "gn_slow",
             "clipped_ema",
+            "clipped_rate_threshold",
             "pred_error_ema",
             "pred_error_var",
             "step",

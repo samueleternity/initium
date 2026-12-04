@@ -1278,6 +1278,7 @@ def main():
     window_eval_seconds = 0.0
     window_steps = 0
     window_text_tokens = 0
+    last_evaluated_step = None
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
@@ -1413,6 +1414,7 @@ def main():
                 torch.cuda.reset_peak_memory_stats(device)
         evaluate_now = result.step % args.evaluate_every == 0
         if evaluate_now:
+            last_evaluated_step = result.step
             eval_started = time.perf_counter()
             validation_metrics = _evaluate_objectives(model, validation_streams, collator,
                                                       tokenizer, device, args.evaluation_batches)
@@ -1475,6 +1477,40 @@ def main():
                                                               "pending_retention_drop": pending_retention_drop,
                                                               "pending_lesson_event": pending_lesson_event})
 
+    # A resumed run may already be at total_steps. Still evaluate that
+    # checkpoint so inference-only changes can be measured without another
+    # optimizer update.
+    if trainer.step_index > 0 and last_evaluated_step != trainer.step_index:
+        validation_metrics = _evaluate_objectives(
+            model, validation_streams, collator, tokenizer, device, args.evaluation_batches
+        )
+        if args.workspace_dependency_diagnostics and "text" in validation_streams:
+            validation_metrics.update(_evaluate_workspace_dependency(
+                model, validation_streams["text"], collator, device,
+                args.evaluation_batches, fixed_rows=workspace_diagnostic_rows,
+            ))
+        if workspace_kv_diagnostic_rows is not None:
+            validation_metrics.update(_evaluate_workspace_kv_dependency(
+                model, workspace_kv_diagnostic_rows, collator, tokenizer, device
+            ))
+        print(
+            f"step={trainer.step_index} final_validation="
+            f"{json.dumps(validation_metrics, sort_keys=True)}",
+            flush=True,
+        )
+        if args.evaluation_logging:
+            with (args.output_dir / "evaluations.jsonl").open("a", encoding="utf-8") as report:
+                report.write(json.dumps({
+                    "step": trainer.step_index, **validation_metrics,
+                    "final_evaluation": True,
+                }) + "\n")
+        if args.diagnostics_jsonl:
+            with diagnostics_path.open("a", encoding="utf-8") as report:
+                report.write(json.dumps({
+                    "step": trainer.step_index,
+                    "event": "final_evaluation",
+                    "validation": validation_metrics,
+                }, sort_keys=True) + "\n")
     data_state = {name: stream.state_dict() for name, stream in streams.items()}
     data_state.update({f"validation_{name}": stream.state_dict()
                        for name, stream in validation_streams.items()})

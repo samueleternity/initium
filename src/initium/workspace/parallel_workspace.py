@@ -211,6 +211,36 @@ class ParallelWorkspace(nn.Module):
         pooled = (weights.unsqueeze(-1) * candidates.float()).sum(2)
         return pooled, weights
 
+    def _ignition_gate(self, probability: torch.Tensor, valid_mask: torch.Tensor | None):
+        """Sample gates in training and select the same probability mass at eval."""
+        if self.training:
+            sampled = (torch.rand_like(probability) < probability).to(probability.dtype)
+            gate = sampled + probability - probability.detach()
+            return gate, sampled
+
+        valid = (
+            torch.ones_like(probability, dtype=torch.bool)
+            if valid_mask is None else valid_mask.to(device=probability.device).bool()
+        )
+        counts = valid.sum(-1)
+        mean_probability = (
+            (probability * valid).sum(-1) / counts.clamp_min(1)
+        )
+        fire_counts = torch.round(mean_probability * counts).long()
+        order = torch.argsort(
+            probability.masked_fill(~valid, float("-inf")),
+            dim=-1,
+            descending=True,
+            stable=True,
+        )
+        ranks = torch.empty_like(order)
+        ranks.scatter_(
+            1, order, torch.arange(probability.shape[1], device=probability.device)
+            .expand_as(order),
+        )
+        fired = ((ranks < fire_counts.unsqueeze(-1)) & valid).to(probability.dtype)
+        return fired, fired
+
     def forward(
         self, h, state, valid_mask=None, bypass=False, shuffle_readback=False,
         routed=None, permute_readback=False, competition_sources=None,
@@ -497,15 +527,7 @@ class ParallelWorkspace(nn.Module):
             u = (torch.sigmoid(self.Wu(h)) * w).clamp(max=0.1)
             if self.Ws is not None:
                 sal = torch.sigmoid(self.Ws(h).squeeze(-1))
-                if self.training:
-                    sampled = torch.rand_like(sal) < sal
-                    gate = sampled.to(sal.dtype) + sal - sal.detach()
-                    ignition_fired = sampled.to(sal.dtype)
-                else:
-                    # Evaluation uses the expected gate to keep held-out loss
-                    # and comparisons reproducible without disabling ignition.
-                    gate = sal
-                    ignition_fired = sal
+                gate, ignition_fired = self._ignition_gate(sal, valid_mask)
                 u = u * gate.unsqueeze(-1)
             if valid_mask is not None:  # padding never writes
                 u = u * valid_mask.unsqueeze(-1).to(u.dtype)
@@ -610,6 +632,25 @@ class ParallelWorkspace(nn.Module):
                     entropy = -(probability.float() * probability.float().clamp_min(1e-8).log()).sum(-1)
                     return entropy / max(math.log(max(self.num_slots, 2)), 1e-8)
 
+                ignition_diagnostics = {}
+                if self.Ws is not None:
+                    ignition_probability = sal.detach().float().clamp(1e-6, 1.0 - 1e-6)
+                    ignition_mean = masked_mean(ignition_probability)
+                    ignition_diagnostics = {
+                        "ignition_fire_rate": masked_mean(ignition_fired.detach()),
+                        "ignition_probability_mean": ignition_mean,
+                        "ignition_probability_std": masked_mean(
+                            (ignition_probability - ignition_mean).square()
+                        ).sqrt(),
+                        "ignition_probability_entropy": masked_mean(
+                            -(
+                                ignition_probability * ignition_probability.log()
+                                + (1.0 - ignition_probability)
+                                * (1.0 - ignition_probability).log()
+                            )
+                        ),
+                    }
+
                 write_usage = (w.detach().float() * mask.unsqueeze(-1)).sum((0, 1))
                 write_usage = write_usage / write_usage.sum().clamp_min(1e-8)
                 read_usage = (alpha.detach().float() * mask.unsqueeze(-1)).sum((0, 1))
@@ -664,13 +705,7 @@ class ParallelWorkspace(nn.Module):
                         }
                         if source_competition is not None else {}
                     ),
-                    **(
-                        {
-                            "ignition_fire_rate": masked_mean(ignition_fired.detach()),
-                            "ignition_probability_mean": masked_mean(sal.detach()),
-                        }
-                        if self.Ws is not None else {}
-                    ),
+                    **ignition_diagnostics,
                     **(
                         {"Wm_rms": self.Wm.weight.detach().square().mean().sqrt()}
                         if self.moe_feed

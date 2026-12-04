@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from initium.data.language.config import ArchitectureConfig
-from initium.data.language.heads import LanguageObjectiveHeads
+from initium.data.language.heads import LanguageObjectiveHeads, WorkspaceKVAnswerHead
 from initium.mamba_controller.split_graph_dnc import SplitGraphDNC
 
 
@@ -24,7 +24,8 @@ class LanguageWorldModel(nn.Module):
 
     def __init__(self, vocab_size: int, *, hidden_size: int = 512,
                  architecture: ArchitectureConfig = ArchitectureConfig(),
-                 action_vocab_size: int | None = None, pad_token_id: int = 0):
+                 action_vocab_size: int | None = None, pad_token_id: int = 0,
+                 workspace_kv_direct_answer_head: bool = False):
         super().__init__()
         if vocab_size < 320:
             raise ValueError("vocabulary must be at least 320 for token-ID input")
@@ -77,6 +78,9 @@ class LanguageWorldModel(nn.Module):
             workspace_ignition=architecture.workspace_ignition,
             workspace_ignition_rate=architecture.workspace_ignition_rate,
             workspace_ignition_lambda=architecture.workspace_ignition_lambda,
+            workspace_competition=architecture.workspace_competition,
+            workspace_competition_blocks=architecture.workspace_competition_blocks,
+            workspace_competition_top_k=architecture.workspace_competition_top_k,
             workspace_broadcast_blocks=architecture.workspace_broadcast_blocks,
             modulation_enabled=architecture.modulation,
             modulation_targets=architecture.modulation_targets,
@@ -100,6 +104,11 @@ class LanguageWorldModel(nn.Module):
             raise ValueError("tied language embeddings require a vocab-to-hidden linear input adapter")
         nn.init.normal_(token_adapter.weight, std=0.02)
         self.objective_heads = LanguageObjectiveHeads(hidden_size, action_vocab_size or vocab_size)
+        rng_state = torch.random.get_rng_state()
+        self.workspace_kv_answer_head = (
+            WorkspaceKVAnswerHead(hidden_size) if workspace_kv_direct_answer_head else None
+        )
+        torch.random.set_rng_state(rng_state)
 
     def encode(self, token_ids: torch.Tensor, *, reset_state: bool = True):
         if token_ids.ndim != 2:
@@ -123,10 +132,21 @@ class LanguageWorldModel(nn.Module):
             workspace_diagnostics = []
             workspace_retrieval_readouts = []
             workspace_retrieval_hiddens = []
+            workspace_token_diagnostics = []
             moe_workspace_diagnostics = []
             carry = None
             state = None
+            workspace = getattr(self.backbone, "parallel_workspace", None)
+            requested_query_positions = (
+                getattr(workspace, "token_diagnostic_query_positions", None)
+                if workspace is not None else None
+            )
+            piece_start = 0
             for piece in token_ids.chunk(chunks, dim=1):
+                if workspace is not None and requested_query_positions is not None:
+                    workspace.token_diagnostic_query_positions = [
+                        int(position) - piece_start for position in requested_query_positions
+                    ]
                 valid = piece.ne(self.pad_token_id)
                 time_major, state = self.backbone(
                     piece,
@@ -145,6 +165,9 @@ class LanguageWorldModel(nn.Module):
                         workspace_retrieval_readouts.append(workspace.last_retrieval_readout)
                     if workspace.last_retrieval_hidden is not None:
                         workspace_retrieval_hiddens.append(workspace.last_retrieval_hidden)
+                    token_diagnostics = getattr(workspace, "last_token_diagnostics", None)
+                    if token_diagnostics:
+                        workspace_token_diagnostics.append(dict(token_diagnostics))
                     aux_loss = workspace.pop_aux_loss()
                     if aux_loss is not None:
                         workspace_aux_losses.append(aux_loss)
@@ -157,6 +180,7 @@ class LanguageWorldModel(nn.Module):
                 )
                 if moe_diagnostics:
                     moe_workspace_diagnostics.append(dict(moe_diagnostics))
+                piece_start += piece.shape[1]
             self._chunk_workspace_aux_loss = (
                 sum(workspace_aux_losses[1:], workspace_aux_losses[0])
                 / len(workspace_aux_losses)
@@ -173,6 +197,38 @@ class LanguageWorldModel(nn.Module):
                     if len(workspace_retrieval_hiddens) == chunks
                     else None
                 )
+                workspace.last_token_diagnostics = (
+                    {
+                        **{
+                            key: torch.cat([item[key] for item in workspace_token_diagnostics], dim=1)
+                            for key in set.intersection(
+                                *(set(item) for item in workspace_token_diagnostics)
+                            )
+                            if key not in {"query_slot_states", "query_slot_mask"}
+                        },
+                        **(
+                            {
+                                "query_slot_states": sum(
+                                    (item["query_slot_states"] for item in workspace_token_diagnostics
+                                     if "query_slot_states" in item),
+                                    torch.zeros_like(next(
+                                        item["query_slot_states"] for item in workspace_token_diagnostics
+                                        if "query_slot_states" in item
+                                    )),
+                                ),
+                                "query_slot_mask": torch.stack(
+                                    [item["query_slot_mask"] for item in workspace_token_diagnostics
+                                     if "query_slot_mask" in item]
+                                ).any(0),
+                            }
+                            if any("query_slot_states" in item for item in workspace_token_diagnostics)
+                            else {}
+                        ),
+                    }
+                    if len(workspace_token_diagnostics) == chunks else None
+                )
+                if requested_query_positions is not None:
+                    workspace.token_diagnostic_query_positions = requested_query_positions
             if workspace is not None and workspace_diagnostics:
                 keys = set.intersection(*(set(item) for item in workspace_diagnostics))
                 workspace.last_diag = {

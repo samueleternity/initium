@@ -40,6 +40,39 @@ class LogicHead(nn.Module):
         return self.net(hidden)
 
 
+class WorkspaceKVAnswerHead(nn.Module):
+    """Score candidate values from the answer-time state and workspace readout."""
+
+    def __init__(self, hidden_size: int):
+        super().__init__()
+        self.query = nn.Sequential(
+            nn.LayerNorm(hidden_size * 2),
+            nn.Linear(hidden_size * 2, hidden_size),
+            nn.GELU(),
+            nn.Linear(hidden_size, hidden_size, bias=False),
+        )
+        self.candidate = nn.Sequential(
+            nn.LayerNorm(hidden_size),
+            nn.Linear(hidden_size, hidden_size, bias=False),
+        )
+        self.logit_scale = nn.Parameter(torch.tensor(10.0).log())
+
+    def forward(
+        self,
+        answer_state: torch.Tensor,
+        workspace_readout: torch.Tensor,
+        candidate_embeddings: torch.Tensor,
+    ) -> torch.Tensor:
+        query = torch.nn.functional.normalize(
+            self.query(torch.cat((answer_state, workspace_readout), dim=-1)), dim=-1
+        )
+        candidates = torch.nn.functional.normalize(
+            self.candidate(candidate_embeddings), dim=-1
+        )
+        scale = self.logit_scale.exp().clamp(max=100.0)
+        return torch.einsum("bd,bcd->bc", query, candidates) * scale
+
+
 class LanguageObjectiveHeads(nn.Module):
     """Auxiliary heads: same-state projector, transition predictor, and logic."""
 

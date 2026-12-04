@@ -762,6 +762,7 @@ class MambaBackboneParallel(nn.Module):
         input_valid_mask: torch.Tensor | None = None,
         bypass: bool = False,
         shuffle_readback: bool = False,
+        permute_readback: bool = False,
         modulation_fn=None,
         mod_blocks=(),
         interlayer_modulation_refresh: bool = False,
@@ -778,6 +779,7 @@ class MambaBackboneParallel(nn.Module):
         mod_context = None
         mod_stats: dict = {}
         routed = route_code = None
+        competition_sources: dict[int, torch.Tensor] = {}
         moe_workspace_states = dict(moe_workspace_states or {})
         self.last_workspace_broadcast_diagnostics = {}
         if self.workspace_broadcast is not None:
@@ -788,7 +790,8 @@ class MambaBackboneParallel(nn.Module):
             if (workspace is not None and i in workspace.broadcast_blocks
                     and aux.get("slots") is not None):
                 h = h + workspace.broadcast_read(
-                    workspace.broadcast_blocks.index(i), h, aux["slots"], bypass=bypass
+                    workspace.broadcast_blocks.index(i), h, aux["slots"], bypass=bypass,
+                    gate=aux.get("broadcast_gate"),
                 ).to(h.dtype)
             if mod is not None and i in mod_blocks:
                 parallel_block = cast(_ParallelBlock, block)
@@ -841,14 +844,33 @@ class MambaBackboneParallel(nn.Module):
                     ).scatter_add_(2, _ix.long(), _wt.float())
                 else:
                     h = moe_block(h, token_mask=token_mask)
+            if (workspace is not None
+                    and i in getattr(workspace, "competition_blocks", ())):
+                # Capture this block's contextual representation before the
+                # workspace injects its readback at ws_block.
+                competition_sources[i] = h
             if workspace is not None and i == ws_block:
+                source_blocks = getattr(workspace, "competition_blocks", ())
+                for source_block in source_blocks:
+                    if source_block not in competition_sources:
+                        raise RuntimeError(
+                            f"writer competition source block {source_block} was not captured"
+                        )
+                source_states = (
+                    torch.stack(
+                        [competition_sources[b] for b in source_blocks], dim=2
+                    )
+                    if source_blocks else None
+                )
                 delta, ws_state, aux = workspace(
                     h,
                     ws_state,
                     valid_mask=input_valid_mask,
                     bypass=bypass,
                     shuffle_readback=shuffle_readback,
+                    permute_readback=permute_readback,
                     routed=routed,
+                    competition_sources=source_states,
                 )
                 if route_code is not None:
                     aux["route_code"] = route_code

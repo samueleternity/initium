@@ -66,6 +66,9 @@ class ArchitectureConfig:
     workspace_ignition: bool = False
     workspace_ignition_rate: float = 0.1
     workspace_ignition_lambda: float = 0.1
+    workspace_competition: bool = False
+    workspace_competition_blocks: tuple[int, ...] = ()
+    workspace_competition_top_k: int = 0
     workspace_broadcast_blocks: tuple[int, ...] = ()
     modulation: bool = True
     modulation_targets: tuple[str, ...] = ("dt",)
@@ -155,8 +158,20 @@ class ArchitectureConfig:
                 for b in self.workspace_broadcast_blocks)
                 or not 0.0 < self.workspace_ignition_rate < 1.0
                 or self.workspace_ignition_lambda < 0
-                or (self.workspace_broadcast_blocks and not self.workspace_parallel_dense)):
+                or ((self.workspace_broadcast_blocks or self.workspace_ignition)
+                    and not self.workspace_parallel_dense)):
             raise ValueError("invalid workspace ignition/broadcast settings")
+        if not self.workspace_competition and self.workspace_competition_blocks:
+            raise ValueError("workspace competition source blocks require competition to be enabled")
+        if (self.workspace_competition
+                and (not self.workspace_parallel_dense
+                     or len(self.workspace_competition_blocks) < 2
+                     or len(set(self.workspace_competition_blocks)) != len(self.workspace_competition_blocks)
+                     or any(b < 0 or b > self.workspace_block_index
+                            for b in self.workspace_competition_blocks)
+                     or not 0 <= self.workspace_competition_top_k
+                     <= len(self.workspace_competition_blocks))):
+            raise ValueError("invalid dense writer competition settings")
         if self.memory_type != "none":
             raise ValueError("the selected parallel dense workspace requires memory_type='none'")
         if not self.workspace_token_id_input:
@@ -257,6 +272,8 @@ class LanguageRunConfig:
     max_grad_norm: float = 1.0
     log_every: int = 20
     workspace_kv_retrieval_weight: float = 0.1
+    workspace_kv_candidate_answer_weight: float = 0.0
+    workspace_kv_direct_answer_weight: float = 0.0
     objective_sampling_weights: dict[str, float] = field(default_factory=lambda: {
         "text": 0.70, "same_state": 0.10, "transition": 0.10, "logic": 0.05,
         "dialogue": 0.05, "workspace_kv": 0.0,
@@ -285,11 +302,29 @@ class LanguageRunConfig:
         if (not math.isfinite(self.workspace_kv_retrieval_weight)
                 or self.workspace_kv_retrieval_weight < 0):
             raise ValueError("workspace key/value retrieval weight must be finite and nonnegative")
+        if (not math.isfinite(self.workspace_kv_candidate_answer_weight)
+                or self.workspace_kv_candidate_answer_weight < 0):
+            raise ValueError(
+                "workspace key/value candidate answer weight must be finite and nonnegative"
+            )
+        if (not math.isfinite(self.workspace_kv_direct_answer_weight)
+                or self.workspace_kv_direct_answer_weight < 0):
+            raise ValueError(
+                "workspace key/value direct answer weight must be finite and nonnegative"
+            )
         if self.loss_weights.workspace_kv > 0:
             if not self.architecture.workspace_parallel_dense:
                 raise ValueError("workspace key/value task requires the parallel dense workspace")
             if not self.architecture.workspace_read_before_write:
                 raise ValueError("workspace key/value task requires workspace_read_before_write")
+        if self.workspace_kv_direct_answer_weight > 0:
+            if self.loss_weights.workspace_kv <= 0:
+                raise ValueError("direct workspace answer head requires the workspace_kv objective")
+            if (not self.architecture.workspace_parallel_dense
+                    or not self.architecture.workspace_read_before_write):
+                raise ValueError(
+                    "direct workspace answer head requires the causal parallel dense workspace"
+                )
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -304,7 +339,7 @@ class LanguageRunConfig:
         architecture_raw = raw.pop("architecture", {})
         for key in ("neuromod_combine", "neuromod_groups", "modulation_targets",
                     "modulation_blocks", "workspace_moe_broadcast_blocks",
-                    "workspace_broadcast_blocks"):
+                    "workspace_broadcast_blocks", "workspace_competition_blocks"):
             if key in architecture_raw:
                 architecture_raw[key] = tuple(architecture_raw[key])
         architecture = ArchitectureConfig(**architecture_raw)

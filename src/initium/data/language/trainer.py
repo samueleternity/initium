@@ -50,7 +50,8 @@ class InterleavedTrainer:
                  total_steps: int = 130_000, warmup_steps: int = 1_000,
                  loss_outlier_gating: bool = False, gate_kappa: float = 2.0,
                  consolidation_lambda: float = 0.1, consolidation_enabled: bool = False,
-                 gradient_gating: bool = False, modulation_alpha_warmup_steps: int = 3000):
+                 gradient_gating: bool = False, modulation_alpha_warmup_steps: int = 3000,
+                 workspace_diagnostics_every: int = 0):
         self.model, self.optimizer = model, optimizer
         self.weights, self.grad_clip = weights, grad_clip
         self.neuromodulator = neuromodulator
@@ -61,10 +62,14 @@ class InterleavedTrainer:
         self.consolidation_enabled = consolidation_enabled
         self.gradient_gating = gradient_gating
         self.modulation_alpha_warmup_steps = max(0, int(modulation_alpha_warmup_steps))
+        self.workspace_diagnostics_every = int(workspace_diagnostics_every)
+        if self.workspace_diagnostics_every < 0:
+            raise ValueError("workspace_diagnostics_every must be >= 0")
         self.step_index = 0
         self._pending_lesson_event = False
         self._pending_eval_signals = {}
         self.last_gradient_group_norms: dict[str, torch.Tensor] = {}
+        self.last_workspace_parameter_diagnostics: dict[str, dict[str, float | None]] = {}
         self.consolidation_anchor = ({
             name: value.detach().float().clone()
             for name, value in model.named_parameters() if value.requires_grad
@@ -115,7 +120,7 @@ class InterleavedTrainer:
             return "workspace"
         if ".modulation_head." in name:
             return "modulation"
-        if name.startswith("objective_heads."):
+        if name.startswith(("objective_heads.", "workspace_kv_answer_head.")):
             return "task_head"
         return "backbone"
 
@@ -164,6 +169,12 @@ class InterleavedTrainer:
         """
         if not objective_batches:
             raise ValueError("an optimizer step needs at least one objective batch")
+        capture_workspace_parameters = (
+            self.workspace_diagnostics_every > 0
+            and (self.step_index + 1) % self.workspace_diagnostics_every == 0
+        )
+        if not capture_workspace_parameters:
+            self.last_workspace_parameter_diagnostics = {}
         self.model.train()
         self._set_learning_rates(self.step_index)
         self.optimizer.zero_grad(set_to_none=True)
@@ -238,6 +249,33 @@ class InterleavedTrainer:
             group: torch.linalg.vector_norm(torch.stack(norms)).detach()
             for group, norms in grouped_grad_norms.items()
         }
+        workspace_parameter_snapshots = {}
+        workspace_parameter_stats = {}
+        if capture_workspace_parameters:
+            probes = (
+                ".Wo.weight", ".Wo.bias", ".Wk.weight", ".Wv.weight",
+                ".Wu.weight", ".Wq.weight", ".slot_keys", ".read_keys",
+                ".read_gate", ".retrieval_query.weight", ".retrieval_value.weight",
+                ".bc_Wo.",
+            )
+            for name, parameter in self.model.named_parameters():
+                if ".parallel_workspace." not in name or not any(p in name for p in probes):
+                    continue
+                before = parameter.detach().float().clone()
+                grad = parameter.grad
+                workspace_parameter_snapshots[name] = before
+                workspace_parameter_stats[name] = {
+                    "parameter_rms_before": float(before.square().mean().sqrt()),
+                    "gradient_rms_preclip": (
+                        float(grad.detach().float().square().mean().sqrt())
+                        if grad is not None else None
+                    ),
+                    "gradient_rms_postclip": None,
+                    "update_rms": None,
+                    "update_to_parameter_rms": None,
+                    "parameter_rms_after": None,
+                    "gradient_present": float(grad is not None),
+                }
         clipped = self.grad_clip is not None and grad_norm_value > self.grad_clip
         gradient_gate_applied = False
         loss_gate_applied = False
@@ -258,7 +296,35 @@ class InterleavedTrainer:
                 for parameter in params:
                     parameter.grad.mul_(0.25)
                 loss_gate_applied = True
+        if capture_workspace_parameters:
+            for name, parameter in self.model.named_parameters():
+                if name not in workspace_parameter_stats:
+                    continue
+                grad = parameter.grad
+                workspace_parameter_stats[name]["gradient_rms_postclip"] = (
+                    float(grad.detach().float().square().mean().sqrt())
+                    if grad is not None else None
+                )
         self.optimizer.step()
+        if capture_workspace_parameters:
+            for name, parameter in self.model.named_parameters():
+                if name not in workspace_parameter_stats:
+                    continue
+                before = workspace_parameter_snapshots[name]
+                after = parameter.detach().float()
+                update_rms = (after - before).square().mean().sqrt()
+                parameter_rms = before.square().mean().sqrt()
+                workspace_parameter_stats[name]["update_rms"] = float(update_rms)
+                workspace_parameter_stats[name]["update_to_parameter_rms"] = float(
+                    update_rms / parameter_rms.clamp_min(1e-12)
+                )
+                workspace_parameter_stats[name]["parameter_rms_after"] = float(
+                    after.square().mean().sqrt()
+                )
+            self.last_workspace_parameter_diagnostics = {
+                name.split("parallel_workspace.", 1)[-1]: values
+                for name, values in workspace_parameter_stats.items()
+            }
         self.step_index += 1
         if self.neuromodulator:
             if lesson_event:

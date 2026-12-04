@@ -61,6 +61,8 @@ class ParallelWorkspace(nn.Module):
         ignition_rate: float = 0.1,
         ignition_lambda: float = 0.1,
         broadcast_blocks: tuple = (),
+        competition_blocks: tuple = (),
+        competition_topk: int = 0,
     ):
         super().__init__()
         if min(d_model, num_slots, key_dim, chunk) < 1:
@@ -73,6 +75,10 @@ class ParallelWorkspace(nn.Module):
             raise ValueError("retrieval loss weight must be finite and nonnegative")
         if retrieval_mode not in {"lag", "content", "key_value"}:
             raise ValueError("retrieval mode must be one of: lag, content, key_value")
+        if not math.isfinite(ignition_rate) or not 0.0 < ignition_rate < 1.0:
+            raise ValueError("ignition rate must be finite and between zero and one")
+        if not math.isfinite(ignition_lambda) or ignition_lambda < 0:
+            raise ValueError("ignition regularization weight must be finite and nonnegative")
         if min(retrieval_min_lag, retrieval_queries, retrieval_negatives) < 1:
             raise ValueError("retrieval lag, query count, and negative count must be positive")
         if retrieval_max_lag <= retrieval_min_lag:
@@ -85,7 +91,22 @@ class ParallelWorkspace(nn.Module):
         self.ignition_rate = float(ignition_rate)
         self.ignition_lambda = float(ignition_lambda)
         self.Ws = nn.Linear(d_model, 1) if self.ignition else None
+        if self.Ws is not None:
+            nn.init.normal_(self.Ws.weight, mean=0.0, std=0.01)
+            nn.init.constant_(self.Ws.bias, math.log(self.ignition_rate / (1.0 - self.ignition_rate)))
         self.broadcast_blocks = tuple(int(b) for b in broadcast_blocks)
+        self.competition_blocks = tuple(int(b) for b in competition_blocks)
+        self.competition_topk = int(competition_topk)
+        if len(self.competition_blocks) == 1:
+            raise ValueError("writer competition requires at least two source blocks")
+        if self.competition_blocks and not 0 <= self.competition_topk <= len(self.competition_blocks):
+            raise ValueError("competition_topk must be zero (soft) or within the source count")
+        self.competition_query = (
+            nn.Linear(d_model, key_dim, bias=False) if self.competition_blocks else None
+        )
+        self.competition_key = (
+            nn.Linear(d_model, key_dim, bias=False) if self.competition_blocks else None
+        )
         _nb = len(self.broadcast_blocks)
         self.bc_Wq = nn.ModuleList(nn.Linear(d_model, key_dim) for _ in range(_nb))
         self.bc_Wo = nn.ModuleList(nn.Linear(d_model, d_model) for _ in range(_nb))
@@ -112,6 +133,7 @@ class ParallelWorkspace(nn.Module):
         self.probe = nn.Linear(d_model, 16)
         nn.init.zeros_(self.Wo.weight)
         nn.init.zeros_(self.Wo.bias)
+        nn.init.constant_(self.Wu.bias, -3.0)
         self.moe_feed = bool(moe_feed)
         self.read_before_write = bool(read_before_write)
         self.readback_prediction_lambda = float(readback_prediction_lambda)
@@ -145,6 +167,9 @@ class ParallelWorkspace(nn.Module):
         self._aux_loss: torch.Tensor | None = None
         self.last_retrieval_readout: torch.Tensor | None = None
         self.last_retrieval_hidden: torch.Tensor | None = None
+        self.capture_token_diagnostics = False
+        self.last_token_diagnostics: dict[str, torch.Tensor] | None = None
+        self.token_diagnostic_query_positions: list[int] | None = None
         if self.moe_feed:
             self.moe_norm = nn.LayerNorm(d_model)
             self.Wm = nn.Linear(d_model, d_model, bias=False)
@@ -153,23 +178,57 @@ class ParallelWorkspace(nn.Module):
     def init_state(self, batch: int, device=None) -> torch.Tensor:
         return torch.zeros(batch, self.num_slots, self.d_model, device=device, dtype=torch.float32)
 
-    def broadcast_read(self, k, h, slots, bypass=False):
+    def broadcast_read(self, k, h, slots, bypass=False, gate=None):
         """Block-k reader over the shared slot trajectory (B,T,S,D)."""
         if bypass:
             return torch.zeros_like(h)
         with torch.autocast(device_type=h.device.type, enabled=False):
             alpha = (self.bc_Wq[k](h.float()) @ self.read_keys.t() * self.scale).softmax(-1)
-            return self.bc_Wo[k](torch.einsum("bts,btsd->btd", alpha, slots))
+            message = self.bc_Wo[k](torch.einsum("bts,btsd->btd", alpha, slots))
+            return message if gate is None else message * gate.float().unsqueeze(-1)
 
-    def forward(self, h, state, valid_mask=None, bypass=False, shuffle_readback=False, routed=None):
+    def _compete_writers(self, h: torch.Tensor, candidates: torch.Tensor):
+        """Select among block-level writer representations, then pool the winners."""
+        if self.competition_query is None or self.competition_key is None:
+            raise ValueError("writer candidates were provided without configured competition")
+        if candidates.ndim != 4 or candidates.shape[:2] != h.shape[:2]:
+            raise ValueError("competition candidates must have shape (batch,time,sources,width)")
+        if candidates.shape[2] != len(self.competition_blocks):
+            raise ValueError("competition candidate count does not match configured source blocks")
+        scores = (
+            self.competition_query(h.float()).unsqueeze(2)
+            * self.competition_key(candidates.float())
+        ).sum(-1) * self.scale
+        soft_weights = scores.softmax(-1)
+        if self.competition_topk:
+            selected = scores.topk(self.competition_topk, dim=-1).indices
+            hard_mask = torch.zeros_like(scores).scatter(-1, selected, 1.0)
+            hard_weights = (soft_weights * hard_mask)
+            hard_weights = hard_weights / hard_weights.sum(-1, keepdim=True).clamp_min(1e-8)
+            weights = hard_weights + soft_weights - soft_weights.detach()
+        else:
+            weights = soft_weights
+        pooled = (weights.unsqueeze(-1) * candidates.float()).sum(2)
+        return pooled, weights
+
+    def forward(
+        self, h, state, valid_mask=None, bypass=False, shuffle_readback=False,
+        routed=None, permute_readback=False, competition_sources=None,
+    ):
         self._aux_loss = None
         self.last_retrieval_readout = None
         self.last_retrieval_hidden = None
+        self.last_token_diagnostics = None
         seg = 128
+        self._token_diagnostic_segment_start = 0
         if torch.is_grad_enabled() or h.shape[1] <= seg or self.broadcast_blocks:
-            result = self._forward_seg(h, state, valid_mask, bypass, shuffle_readback, routed)
+            result = self._forward_seg(
+                h, state, valid_mask, bypass, shuffle_readback, routed, permute_readback,
+                competition_sources,
+            )
             self.last_retrieval_readout = result[2].get("retrieval_readout")
             self.last_retrieval_hidden = result[2].get("retrieval_hidden")
+            self.last_token_diagnostics = result[2].get("token_diagnostics")
             if (not self.training and self.retrieval_query is not None
                     and result[2].get("retrieval_readout") is not None):
                 retrieval_loss = self._retrieval_objective(
@@ -181,7 +240,9 @@ class ParallelWorkspace(nn.Module):
         deltas, readouts, retrieval_readouts, retrieval_hiddens = [], [], [], []
         diagnostic_sums: dict[str, torch.Tensor] = {}
         diagnostic_weight = h.new_zeros((), dtype=torch.float32)
+        token_diagnostic_parts: dict[str, list[torch.Tensor]] = {}
         for s in range(0, h.shape[1], seg):
+            self._token_diagnostic_segment_start = s
             segment_mask = None if valid_mask is None else valid_mask[:, s : s + seg]
             d, state, aux = self._forward_seg(
                 h[:, s : s + seg],
@@ -190,6 +251,8 @@ class ParallelWorkspace(nn.Module):
                 bypass,
                 shuffle_readback,
                 None if routed is None else routed[:, s : s + seg],
+                permute_readback,
+                None if competition_sources is None else competition_sources[:, s : s + seg],
             )
             deltas.append(d)
             if "readout" in aux:
@@ -198,6 +261,9 @@ class ParallelWorkspace(nn.Module):
                 retrieval_readouts.append(aux["retrieval_readout"])
             if "retrieval_hidden" in aux:
                 retrieval_hiddens.append(aux["retrieval_hidden"])
+            if "token_diagnostics" in aux:
+                for name, value in aux["token_diagnostics"].items():
+                    token_diagnostic_parts.setdefault(name, []).append(value)
             if self.last_diag:
                 weight = (
                     segment_mask.float().sum()
@@ -220,15 +286,34 @@ class ParallelWorkspace(nn.Module):
         self.last_retrieval_hidden = (
             torch.cat(retrieval_hiddens, 1) if retrieval_hiddens else None
         )
+        self.last_token_diagnostics = (
+            {
+                **{
+                    name: torch.cat(parts, 1)
+                    for name, parts in token_diagnostic_parts.items()
+                    if name not in {"query_slot_states", "query_slot_mask"}
+                },
+                **(
+                    {
+                        "query_slot_states": sum(
+                            token_diagnostic_parts["query_slot_states"][1:],
+                            token_diagnostic_parts["query_slot_states"][0],
+                        ),
+                        "query_slot_mask": torch.stack(
+                            token_diagnostic_parts["query_slot_mask"]
+                        ).any(0),
+                    }
+                    if "query_slot_states" in token_diagnostic_parts else {}
+                ),
+            }
+            if token_diagnostic_parts else None
+        )
         if self.retrieval_query is not None and self.last_retrieval_readout is not None:
             retrieval_loss = self._retrieval_objective(
                 h, self.last_retrieval_readout, valid_mask, deterministic=True
             )
             if retrieval_loss is not None:
                 self.last_diag["retrieval_loss"] = retrieval_loss.detach()
-                if self.Ws is not None:
-                    self.last_diag["ignition_rate"] = masked_mean(gate.detach().round())
-                    self.last_diag["ignition_salience"] = masked_mean(sal.detach())
         aux = {"readout": full_readout} if full_readout is not None else {}
         if self.last_retrieval_readout is not None:
             aux["retrieval_readout"] = self.last_retrieval_readout
@@ -390,22 +475,37 @@ class ParallelWorkspace(nn.Module):
             )
 
     def _forward_seg(
-        self, h, state, valid_mask=None, bypass=False, shuffle_readback=False, routed=None
+        self, h, state, valid_mask=None, bypass=False, shuffle_readback=False,
+        routed=None, permute_readback=False, competition_sources=None,
     ):
         """h: (B,T,D); state: (B,S,D). Returns (delta (B,T,D) fp32, new_state, aux)."""
         with torch.autocast(device_type=h.device.type, enabled=False):
             h = h.float()
             rd = None if routed is None else self.Wm(self.moe_norm(routed.detach().float()))
-            src = h
-            w = (self.Wk(h) @ self.slot_keys.t() * self.scale).softmax(-1)
+            source_competition = None
+            if self.competition_blocks:
+                if competition_sources is None:
+                    raise ValueError("configured writer competition requires layer source states")
+                src, source_competition = self._compete_writers(h, competition_sources)
+            else:
+                src = h
+            w = (self.Wk(src) @ self.slot_keys.t() * self.scale).softmax(-1)
             if self.write_topk:
                 values, indices = w.topk(self.write_topk, dim=-1)
                 w = torch.zeros_like(w).scatter(-1, indices, values)
                 w = w / w.sum(-1, keepdim=True).clamp_min(torch.finfo(w.dtype).tiny)
-            u = (torch.sigmoid(self.Wu(h)) * w).clamp(max=1.0 - 1e-3)
+            u = (torch.sigmoid(self.Wu(h)) * w).clamp(max=0.1)
             if self.Ws is not None:
                 sal = torch.sigmoid(self.Ws(h).squeeze(-1))
-                gate = (sal > 0.5).to(sal.dtype) + sal - sal.detach()
+                if self.training:
+                    sampled = torch.rand_like(sal) < sal
+                    gate = sampled.to(sal.dtype) + sal - sal.detach()
+                    ignition_fired = sampled.to(sal.dtype)
+                else:
+                    # Evaluation uses the expected gate to keep held-out loss
+                    # and comparisons reproducible without disabling ignition.
+                    gate = sal
+                    ignition_fired = sal
                 u = u * gate.unsqueeze(-1)
             if valid_mask is not None:  # padding never writes
                 u = u * valid_mask.unsqueeze(-1).to(u.dtype)
@@ -427,16 +527,23 @@ class ParallelWorkspace(nn.Module):
                 elif self.num_slots > 1:
                     cr_after_write = cr_after_write.roll(1, 2)
                     cr_before_write = cr_before_write.roll(1, 2)
-            alpha = (
+            read_logits = (
                 self.Wq(h if rd is None else h + rd) @ self.read_keys.t() * self.scale
-            ).softmax(-1)
+            )
+            alpha = (4.0 * torch.tanh(read_logits / 4.0)).softmax(-1)
             readout_after_write = torch.einsum("bts,btsd->btd", alpha, cr_after_write)
             readout_before_write = torch.einsum("bts,btsd->btd", alpha, cr_before_write)
             r = readout_before_write if self.read_before_write else readout_after_write
+            if permute_readback:
+                if r.shape[0] < 2:
+                    raise ValueError("readback permutation requires batch size >= 2")
+                r = r.roll(1, dims=0)
             delta = (
                 torch.zeros_like(h) if bypass
                 else torch.sigmoid(self.read_gate) * self.Wo(r)
             )
+            if self.Ws is not None:
+                delta = delta * gate.unsqueeze(-1)
             causal_retrieval = (
                 self.read_before_write or self.retrieval_mode in {"content", "key_value"}
             )
@@ -537,6 +644,34 @@ class ParallelWorkspace(nn.Module):
                         / self.num_slots * 0.05
                     ).float().mean(),
                     **(
+                        {
+                            "writer_competition_entropy": masked_mean(
+                                -(source_competition.detach().float()
+                                  * source_competition.detach().float().clamp_min(1e-8).log()
+                                  ).sum(-1)
+                                / max(math.log(max(source_competition.shape[-1], 2)), 1e-8)
+                            ),
+                            "writer_competition_top_probability": masked_mean(
+                                source_competition.detach().amax(-1)
+                            ),
+                            **{
+                                f"writer_competition_source_{index}_frequency": (
+                                    (source_competition.detach().argmax(-1) == index)
+                                    .float().mul(mask).sum() / denom
+                                )
+                                for index in range(source_competition.shape[-1])
+                            },
+                        }
+                        if source_competition is not None else {}
+                    ),
+                    **(
+                        {
+                            "ignition_fire_rate": masked_mean(ignition_fired.detach()),
+                            "ignition_probability_mean": masked_mean(sal.detach()),
+                        }
+                        if self.Ws is not None else {}
+                    ),
+                    **(
                         {"Wm_rms": self.Wm.weight.detach().square().mean().sqrt()}
                         if self.moe_feed
                         else {}
@@ -550,12 +685,26 @@ class ParallelWorkspace(nn.Module):
                         if retrieval_loss is not None else {}
                     ),
                 }
+        slots = cr_before_write if self.read_before_write else cr_after_write
+        diagnostic_slots = cr_before_write if causal_retrieval else slots
+        if permute_readback and self.broadcast_blocks:
+            slots = slots.roll(1, dims=0)
+            diagnostic_slots = diagnostic_slots.roll(1, dims=0)
         aux = {
             "readout": r,
             "retrieval_readout": retrieval_readout,
             "retrieval_hidden": h,
-            **({"slots": cr_before_write if self.read_before_write else cr_after_write}
-               if self.broadcast_blocks else {}),
+            **({"broadcast_gate": gate} if self.Ws is not None else {}),
+            **({"slots": slots} if self.broadcast_blocks else {}),
+            **(
+                {"token_diagnostics": {
+                    "write_weights": w.detach(),
+                    "write_update": u.detach(),
+                    "read_weights": alpha.detach(),
+                    **self._query_slot_diagnostic(diagnostic_slots),
+                }}
+                if self.capture_token_diagnostics else {}
+            ),
         }
         if torch.is_grad_enabled():
             si = w.argmax(-1)
@@ -563,6 +712,21 @@ class ParallelWorkspace(nn.Module):
                 2, si[..., None, None].expand(-1, -1, 1, c.shape[-1])
             ).squeeze(2)
         return delta, new_state, aux
+
+    def _query_slot_diagnostic(self, slots: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Capture only each example's query-time slot bank to keep diagnostics small."""
+        positions = self.token_diagnostic_query_positions
+        if positions is None:
+            return {}
+        states = slots.new_zeros((slots.shape[0], slots.shape[2], slots.shape[3]))
+        mask = torch.zeros((slots.shape[0],), device=slots.device, dtype=torch.bool)
+        segment_start = int(getattr(self, "_token_diagnostic_segment_start", 0))
+        for batch_index, position in enumerate(positions[:slots.shape[0]]):
+            local_position = int(position) - segment_start
+            if 0 <= local_position < slots.shape[1]:
+                states[batch_index] = slots[batch_index, local_position].detach()
+                mask[batch_index] = True
+        return {"query_slot_states": states, "query_slot_mask": mask}
 
     def pop_aux_loss(self) -> torch.Tensor | None:
         loss, self._aux_loss = self._aux_loss, None

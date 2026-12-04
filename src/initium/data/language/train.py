@@ -31,6 +31,9 @@ from initium.data.language.tokenizer import load_tokenizer
 from initium.data.language.trainer import AccumulatedBatches, InterleavedTrainer
 from initium.data.language.workspace_key_value import (
     answer_accuracy as workspace_kv_answer_accuracy,
+    candidate_answer_metrics as workspace_kv_candidate_answer_metrics,
+    direct_answer_logits as workspace_kv_direct_answer_logits,
+    direct_answer_metrics as workspace_kv_direct_answer_metrics,
     key_value_retrieval_loss,
 )
 from initium.training.neuromodulator import Neuromodulator
@@ -81,6 +84,10 @@ def _parse_args():
                         help="fixed validation batches used by context-use diagnostics; defaults to evaluation-batches")
     parser.add_argument("--max-grad-norm", type=float)
     parser.add_argument("--log-every", type=int)
+    parser.add_argument(
+        "--collapse-diagnostics-every", type=int, default=0,
+        help="capture workspace parameter/gradient/update diagnostics every N optimizer steps; 0 disables",
+    )
     parser.add_argument("--total-steps", type=int)
     parser.add_argument("--checkpoint-every", type=int)
     parser.add_argument("--consolidation-anchor-every", type=int,
@@ -152,9 +159,23 @@ def _parse_args():
     parser.add_argument("--workspace-ignition", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--workspace-ignition-rate", type=float)
     parser.add_argument("--workspace-ignition-lambda", type=float)
+    parser.add_argument("--workspace-competition", action=argparse.BooleanOptionalAction, default=None,
+                        help="enable dense layer-source competition for workspace writes")
+    parser.add_argument("--workspace-competition-blocks", nargs="+", type=int,
+                        help="backbone block outputs competing as workspace write sources")
+    parser.add_argument("--workspace-competition-top-k", type=int,
+                        help="0 uses soft competition; 1 selects one source with a straight-through estimator")
     parser.add_argument("--workspace-broadcast-blocks", nargs="+", type=int)
     parser.add_argument("--workspace-kv-retrieval-weight", type=float,
                         help="contrastive readback-to-value loss weight for explicit synthetic key/value examples")
+    parser.add_argument(
+        "--workspace-kv-candidate-answer-weight", type=float,
+        help="weight for candidate-restricted CE on the language model's own answer logits",
+    )
+    parser.add_argument(
+        "--workspace-kv-direct-answer-weight", type=float,
+        help="weight for a separate answer-time head conditioned on query state and workspace readout",
+    )
     parser.add_argument("--workspace-kv-dependency-diagnostics",
                         action=argparse.BooleanOptionalAction, default=True,
                         help="evaluate synthetic key/value answer/retrieval with full, bypassed, and shuffled workspace readback")
@@ -263,7 +284,11 @@ def _optimizer_groups(model, weight_decay, modulation_lr_scale=1.0):
         ) else 0.0
         grouped.setdefault((group, decay), []).append(parameter)
     return [{"params": params, "nm_group": group, "weight_decay": decay,
-             "lr_multiplier": modulation_lr_scale if group == "modulation" else 1.0}
+             "lr_multiplier": (
+                 modulation_lr_scale if group == "modulation"
+                 else 0.3 if group == "workspace"
+                 else 1.0
+             )}
             for (group, decay), params in grouped.items()]
 
 
@@ -303,6 +328,8 @@ def _apply_cli_overrides(config, args):
         "workspace_ignition": "workspace_ignition",
         "workspace_ignition_rate": "workspace_ignition_rate",
         "workspace_ignition_lambda": "workspace_ignition_lambda",
+        "workspace_competition": "workspace_competition",
+        "workspace_competition_top_k": "workspace_competition_top_k",
         "modulation": "modulation",
         "mod_interlayer_refresh": "modulation_interlayer_refresh",
         "mod_source": "modulation_source",
@@ -373,6 +400,12 @@ def _apply_cli_overrides(config, args):
         arch_values["workspace_moe_broadcast_blocks"] = tuple(args.workspace_moe_broadcast_blocks)
     if args.workspace_broadcast_blocks is not None:
         arch_values["workspace_broadcast_blocks"] = tuple(args.workspace_broadcast_blocks)
+    if args.workspace_competition_blocks is not None:
+        arch_values["workspace_competition_blocks"] = tuple(args.workspace_competition_blocks)
+        if args.workspace_competition is None:
+            arch_values["workspace_competition"] = True
+    elif args.workspace_competition is False:
+        arch_values["workspace_competition_blocks"] = ()
     alpha_fields = {"dt": args.mod_alpha_dt, "a": args.mod_alpha_a, "B": args.mod_alpha_B,
                     "C": args.mod_alpha_C, "D": args.mod_alpha_D}
     if any(value is not None for value in alpha_fields.values()):
@@ -390,6 +423,8 @@ def _apply_cli_overrides(config, args):
         "max_grad_norm": "max_grad_norm", "log_every": "log_every",
         "max_sequence_tokens": "max_sequence_tokens",
         "workspace_kv_retrieval_weight": "workspace_kv_retrieval_weight",
+        "workspace_kv_candidate_answer_weight": "workspace_kv_candidate_answer_weight",
+        "workspace_kv_direct_answer_weight": "workspace_kv_direct_answer_weight",
     }
     root_values = {field: getattr(args, arg) for arg, field in root_fields.items()
                    if getattr(args, arg) is not None}
@@ -512,8 +547,45 @@ def _forward_loss(model, collator, tokenizer, device, objective, rows, *, split=
         workspace.last_diag["explicit_kv_retrieval_accuracy"] = retrieval_accuracy.detach()
         workspace.last_diag["explicit_kv_answer_accuracy"] = answer_acc.detach()
         answer_loss = causal_lm_loss(output.logits, batch["labels"].to(device))
+        candidate_answer_loss, candidate_answer_accuracy, candidate_answer_margin = (
+            workspace_kv_candidate_answer_metrics(output.logits, batch)
+        )
+        workspace.last_diag["explicit_kv_candidate_answer_loss"] = candidate_answer_loss.detach()
+        workspace.last_diag["explicit_kv_candidate_answer_accuracy"] = (
+            candidate_answer_accuracy.detach()
+        )
+        workspace.last_diag["explicit_kv_candidate_answer_margin"] = (
+            candidate_answer_margin.detach()
+        )
+        direct_answer_loss = None
+        if model.workspace_kv_answer_head is not None:
+            direct_logits = workspace_kv_direct_answer_logits(
+                model.workspace_kv_answer_head,
+                workspace.last_retrieval_hidden,
+                workspace.last_retrieval_readout,
+                model.output_weight(),
+                batch,
+            )
+            direct_answer_loss, direct_answer_accuracy, direct_answer_margin = (
+                workspace_kv_direct_answer_metrics(direct_logits, batch)
+            )
+            workspace.last_diag["explicit_kv_direct_answer_loss"] = (
+                direct_answer_loss.detach()
+            )
+            workspace.last_diag["explicit_kv_direct_answer_accuracy"] = (
+                direct_answer_accuracy.detach()
+            )
+            workspace.last_diag["explicit_kv_direct_answer_margin"] = (
+                direct_answer_margin.detach()
+            )
         auxiliary = _sum_auxiliary_losses(model.pop_modulation_aux_loss())
-        task_loss = answer_loss + collator.workspace_kv_retrieval_weight * retrieval_loss
+        task_loss = (
+            answer_loss
+            + collator.workspace_kv_retrieval_weight * retrieval_loss
+            + collator.workspace_kv_candidate_answer_weight * candidate_answer_loss
+            + collator.workspace_kv_direct_answer_weight
+            * (direct_answer_loss if direct_answer_loss is not None else 0.0)
+        )
         return LossBundle(workspace_kv=task_loss, auxiliary=auxiliary)
     raise ValueError(f"unknown objective {objective!r}")
 
@@ -625,38 +697,114 @@ def _evaluate_workspace_kv_dependency(
         return {}
     old_bypass = backbone.workspace_eval_bypass
     old_shuffle = backbone.workspace_eval_shuffle_readback
+    old_permute = backbone.workspace_eval_permute_readback
     was_training = model.training
     values = {}
     # A null-control checkpoint must stay null during evaluation. In
     # particular, do not switch its workspace back on for the condition named
     # "full"; that condition means its trained, bypassed behavior.
     conditions = (
-        ("full", old_bypass, False),
-        ("bypass", True, False),
-        ("shuffle", old_bypass, not old_bypass),
+        ("full", old_bypass, False, False),
+        ("bypass", True, False, False),
+        ("shuffle", old_bypass, not old_bypass, False),
+        # This permutes the completed, cue-conditioned readout after the model
+        # has produced it. Unlike slot shuffling, it also breaks the alignment
+        # between this example's query readout and its candidate values.
+        ("readout_permute", old_bypass, False, False),
+        # This counterfactual permutes the workspace readout before it reaches
+        # the residual stream and downstream workspace broadcast blocks.
+        ("answer_readout_permute", old_bypass, False, True),
     )
     try:
         model.eval()
-        for label, bypass, shuffle in conditions:
+        for label, bypass, shuffle, permute in conditions:
             backbone.workspace_eval_bypass = bypass
             backbone.workspace_eval_shuffle_readback = shuffle
+            backbone.workspace_eval_permute_readback = permute
             reports = []
             with torch.inference_mode():
                 for rows in rows_by_batch:
-                    _forward_loss(model, collator, tokenizer, device, "workspace_kv", rows)
-                    reports.append(_module_diagnostics(workspace.last_diag))
+                    batch = collator.workspace_key_value(rows)
+                    output = model(batch["input_ids"].to(device))
+                    readout = workspace.last_retrieval_readout
+                    candidate_hidden = workspace.last_retrieval_hidden
+                    if readout is None or candidate_hidden is None:
+                        raise RuntimeError("workspace KV readout is unavailable during dependency evaluation")
+                    if label == "readout_permute":
+                        if readout.shape[0] < 2:
+                            raise ValueError(
+                                "readout permutation diagnostic requires evaluation batch size >= 2"
+                            )
+                        readout = readout.roll(1, dims=0)
+                    retrieval_loss, retrieval_accuracy, _ = key_value_retrieval_loss(
+                        readout, candidate_hidden, batch,
+                        temperature=workspace.retrieval_temperature,
+                    )
+                    answer_accuracy = workspace_kv_answer_accuracy(output.logits, batch)
+                    answer_candidate_loss, answer_candidate_accuracy, answer_candidate_margin = (
+                        workspace_kv_candidate_answer_metrics(output.logits, batch)
+                    )
+                    workspace.last_diag["explicit_kv_retrieval_loss"] = retrieval_loss.detach()
+                    workspace.last_diag["explicit_kv_retrieval_accuracy"] = retrieval_accuracy.detach()
+                    workspace.last_diag["explicit_kv_answer_accuracy"] = answer_accuracy.detach()
+                    report = _module_diagnostics(workspace.last_diag)
+                    report["candidate_answer_loss"] = float(answer_candidate_loss)
+                    report["candidate_answer_accuracy"] = float(answer_candidate_accuracy)
+                    report["candidate_answer_margin"] = float(answer_candidate_margin)
+                    if model.workspace_kv_answer_head is not None:
+                        direct_readout = workspace.last_retrieval_readout
+                        if label == "readout_permute":
+                            if direct_readout.shape[0] < 2:
+                                raise ValueError(
+                                    "direct answer readout permutation requires evaluation batch size >= 2"
+                                )
+                            direct_readout = direct_readout.roll(1, dims=0)
+                        direct_logits = workspace_kv_direct_answer_logits(
+                            model.workspace_kv_answer_head,
+                            workspace.last_retrieval_hidden,
+                            direct_readout,
+                            model.output_weight(),
+                            batch,
+                        )
+                        direct_loss, direct_accuracy, direct_margin = (
+                            workspace_kv_direct_answer_metrics(direct_logits, batch)
+                        )
+                        report["direct_answer_candidate_loss"] = float(direct_loss)
+                        report["direct_answer_candidate_accuracy"] = float(direct_accuracy)
+                        report["direct_answer_candidate_margin"] = float(direct_margin)
+                    reports.append(report)
+                    model.pop_modulation_aux_loss()
+            metrics = (
+                ("explicit_kv_retrieval_accuracy", "explicit_kv_retrieval_loss")
+                if label == "readout_permute" else
+                ("candidate_answer_accuracy", "candidate_answer_loss", "candidate_answer_margin")
+                if label == "answer_readout_permute" else
+                ("explicit_kv_answer_accuracy", "explicit_kv_retrieval_accuracy",
+                 "explicit_kv_retrieval_loss", "candidate_answer_accuracy",
+                 "candidate_answer_loss", "candidate_answer_margin")
+            )
+            for metric in metrics:
+                observed = [report[metric] for report in reports if metric in report]
+                if observed:
+                    metric_name = metric.removeprefix("explicit_kv_")
+                    values[f"workspace_kv_{label}_{metric_name}"] = (
+                        sum(observed) / len(observed)
+                    )
             for metric in (
-                "explicit_kv_answer_accuracy", "explicit_kv_retrieval_accuracy",
-                "explicit_kv_retrieval_loss",
+                "direct_answer_candidate_accuracy",
+                "direct_answer_candidate_loss",
+                "direct_answer_candidate_margin",
             ):
                 observed = [report[metric] for report in reports if metric in report]
                 if observed:
-                    values[f"workspace_kv_{label}_{metric.removeprefix('explicit_kv_')}"] = (
+                    metric_name = metric.removeprefix("direct_answer_candidate_")
+                    values[f"workspace_kv_direct_answer_{label}_{metric_name}"] = (
                         sum(observed) / len(observed)
                     )
     finally:
         backbone.workspace_eval_bypass = old_bypass
         backbone.workspace_eval_shuffle_readback = old_shuffle
+        backbone.workspace_eval_permute_readback = old_permute
         model.train(was_training)
     return values
 
@@ -758,6 +906,18 @@ def _runtime_diagnostics(model, trainer, device) -> dict:
         "gradient_group_norms": _module_diagnostics(
             getattr(trainer, "last_gradient_group_norms", {})
         ),
+        "workspace_parameter_diagnostics": getattr(
+            trainer, "last_workspace_parameter_diagnostics", {}
+        ),
+        "optimizer_group_settings": [
+            {
+                "group": group.get("nm_group", "backbone"),
+                "learning_rate": float(group["lr"]),
+                "weight_decay": float(group.get("weight_decay", 0.0)),
+                "parameter_count": sum(parameter.numel() for parameter in group["params"]),
+            }
+            for group in trainer.optimizer.param_groups
+        ],
         "learning_rates": learning_rates,
         "parallel_workspace": (
             _module_diagnostics(getattr(pws, "last_diag", {}))
@@ -840,6 +1000,8 @@ def main():
         args.context_diagnostic_batches = args.evaluation_batches
     if args.context_diagnostic_batches < 1:
         raise SystemExit("--context-diagnostic-batches must be positive")
+    if args.collapse_diagnostics_every < 0:
+        raise SystemExit("--collapse-diagnostics-every must be >= 0")
     if args.workspace_kv_test_examples is not None and args.workspace_kv_test_examples < 1:
         raise SystemExit("--workspace-kv-test-examples must be positive")
     if args.workspace_kv_train_examples < 1:
@@ -896,6 +1058,10 @@ def main():
         raise SystemExit(f"config vocab_size={config.vocab_size} but tokenizer has {vocab_size}")
     collator = LanguageCollator(tokenizer, max_length=config.max_sequence_tokens)
     collator.workspace_kv_retrieval_weight = config.workspace_kv_retrieval_weight
+    collator.workspace_kv_candidate_answer_weight = (
+        config.workspace_kv_candidate_answer_weight
+    )
+    collator.workspace_kv_direct_answer_weight = config.workspace_kv_direct_answer_weight
     eos_id = collator.eos_id if args.single_doc_windows else None
 
     sources = {"text": train_shards}
@@ -927,6 +1093,7 @@ def main():
     model = LanguageWorldModel(
         vocab_size, hidden_size=config.hidden_size, architecture=architecture,
         pad_token_id=tokenizer.token_to_id("<pad>"),
+        workspace_kv_direct_answer_head=config.workspace_kv_direct_answer_weight > 0,
     ).to(device=device, dtype=torch.float32)
     model.carry_chunks = args.carry_chunks
     model.backbone.workspace_eval_bypass = args.workspace_null
@@ -972,6 +1139,7 @@ def main():
         consolidation_enabled="consolidation" in nm_arms,
         gradient_gating="gate" in nm_arms,
         modulation_alpha_warmup_steps=architecture.modulation_alpha_warmup_steps,
+        workspace_diagnostics_every=args.collapse_diagnostics_every,
     )
     if architecture.total_steps < 1 or architecture.checkpoint_every < 1:
         raise SystemExit("total_steps and checkpoint_every in the run config must be positive")
@@ -1015,6 +1183,7 @@ def main():
         "evaluation_log_every": args.evaluation_log_every,
         "evaluation_logging": args.evaluation_logging,
         "diagnostics_jsonl": args.diagnostics_jsonl,
+        "collapse_diagnostics_every": args.collapse_diagnostics_every,
     }, indent=2) + "\n", encoding="utf-8")
     (args.output_dir / "resolved_config.json").write_text(
         json.dumps(run_config, indent=2) + "\n", encoding="utf-8"
@@ -1190,6 +1359,28 @@ def main():
                         f"{k}:{v:.3g}" for k, v in sorted(runtime_diag["gradient_group_norms"].items())
                     )
                 )
+            parameter_diagnostics = runtime_diag["workspace_parameter_diagnostics"]
+            if parameter_diagnostics:
+                probe_names = (
+                    "Wo.weight", "Wk.weight", "Wv.weight", "Wu.weight",
+                    "Wq.weight", "retrieval_query.weight", "retrieval_value.weight",
+                )
+                probes = []
+                for probe_name in probe_names:
+                    item = parameter_diagnostics.get(probe_name)
+                    if item is None:
+                        continue
+                    grad_preclip = item["gradient_rms_preclip"]
+                    grad_postclip = item["gradient_rms_postclip"]
+                    grad_preclip = float("nan") if grad_preclip is None else grad_preclip
+                    grad_postclip = float("nan") if grad_postclip is None else grad_postclip
+                    probes.append(
+                        f"{probe_name}:p={item['parameter_rms_before']:.2g}"
+                        f",g={grad_preclip:.2g}->{grad_postclip:.2g}"
+                        f",u/p={item['update_to_parameter_rms']:.2g}"
+                    )
+                if probes:
+                    diag_parts.append("workspace_params=" + ";".join(probes))
             diag_parts.append(
                 "lr=" + ",".join(f"{k}:{v:.2e}" for k, v in sorted(runtime_diag["learning_rates"].items()))
             )
@@ -1235,14 +1426,24 @@ def main():
                 validation_metrics.update(_evaluate_workspace_kv_dependency(
                     model, workspace_kv_diagnostic_rows, collator, tokenizer, device
                 ))
-            validation_loss = validation_metrics["text_loss"]
-            retention_drop = (max(0.0, (validation_loss - prior_validation) / max(prior_validation, 1e-8))
-                              if prior_validation is not None else 0.0)
-            pending_retention_drop = retention_drop
-            pending_lesson_event = architecture.neuromod_retention_control
-            prior_validation = validation_loss
+            validation_loss = validation_metrics.get("text_loss")
+            if validation_loss is not None:
+                retention_drop = (
+                    max(0.0, (validation_loss - prior_validation) / max(prior_validation, 1e-8))
+                    if prior_validation is not None else 0.0
+                )
+                prior_validation = validation_loss
+                pending_retention_drop = retention_drop
+                pending_lesson_event = architecture.neuromod_retention_control
+            else:
+                # Retention control is driven by text validation. KV-only (or
+                # other non-text) runs have no such signal, so skip the lesson
+                # event instead of indexing a missing text_loss metric.
+                retention_drop = 0.0
+                pending_retention_drop = 0.0
+                pending_lesson_event = False
             if args.evaluation_logging and result.step % args.evaluation_log_every == 0:
-                if args.modulation_pathway_diagnostics:
+                if args.modulation_pathway_diagnostics and "text" in validation_streams:
                     validation_metrics.update(_evaluate_modulation_pathways(
                         model, validation_streams["text"], collator, device,
                         args.evaluation_batches, fixed_rows=workspace_diagnostic_rows,

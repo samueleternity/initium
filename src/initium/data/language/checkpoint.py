@@ -23,6 +23,8 @@ def canonical_config_hash(config: dict) -> str:
     # Defaults introduced with the optional synthetic key/value workspace task
     # preserve resume compatibility for checkpoints written before that task.
     compatible.setdefault("workspace_kv_retrieval_weight", 0.1)
+    compatible.setdefault("workspace_kv_candidate_answer_weight", 0.0)
+    compatible.setdefault("workspace_kv_direct_answer_weight", 0.0)
     compatible.setdefault("loss_weights", {}).setdefault("workspace_kv", 0.0)
     compatible.setdefault("objective_sampling_weights", {}).setdefault("workspace_kv", 0.0)
     compatible.pop("log_every", None)
@@ -37,6 +39,9 @@ def canonical_config_hash(config: dict) -> str:
         architecture.setdefault("workspace_ignition_rate", 0.1)
         architecture.setdefault("workspace_ignition_lambda", 0.1)
         architecture.setdefault("workspace_broadcast_blocks", [])
+        architecture.setdefault("workspace_competition", False)
+        architecture.setdefault("workspace_competition_blocks", [])
+        architecture.setdefault("workspace_competition_top_k", 0)
         # Old runs refreshed consolidation anchors at checkpoint boundaries.
         # Preserve that learned schedule when loading their checkpoints.
         architecture.setdefault(

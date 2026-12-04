@@ -340,6 +340,9 @@ class SplitGraphDNC(nn.Module):
         workspace_ignition: bool = False,
         workspace_ignition_rate: float = 0.1,
         workspace_ignition_lambda: float = 0.1,
+        workspace_competition: bool = False,
+        workspace_competition_blocks: tuple = (),
+        workspace_competition_top_k: int = 0,
         workspace_broadcast_blocks: tuple = (),
         modulation_route_code: bool = False,
         modulation_enabled: bool = False,
@@ -603,6 +606,7 @@ class SplitGraphDNC(nn.Module):
         # and without workspace readback using identical learned weights.
         self.workspace_eval_bypass = False
         self.workspace_eval_shuffle_readback = False
+        self.workspace_eval_permute_readback = False
 
         # Mamba bookkeeping, for checkpoint self-description -- same
         # rationale/convention as MambaDNC (mamba_controller.py).
@@ -1009,6 +1013,10 @@ class SplitGraphDNC(nn.Module):
                 ignition_rate=workspace_ignition_rate,
                 ignition_lambda=workspace_ignition_lambda,
                 broadcast_blocks=tuple(workspace_broadcast_blocks),
+                competition_blocks=(
+                    tuple(workspace_competition_blocks) if workspace_competition else ()
+                ),
+                competition_topk=workspace_competition_top_k,
             )
             torch.random.set_rng_state(_pw_rng)
             if modulation_enabled:
@@ -1820,6 +1828,7 @@ class SplitGraphDNC(nn.Module):
                 input_valid_mask=ws_valid,
                 bypass=self.workspace_eval_bypass,
                 shuffle_readback=self.workspace_eval_shuffle_readback,
+                permute_readback=self.workspace_eval_permute_readback,
                 modulation_fn=self._modulation_fn(ws_valid),
                 mod_blocks=tuple(self.modulation_head.mod_blocks)
                 if self.modulation_head is not None

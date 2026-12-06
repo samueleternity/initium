@@ -91,6 +91,10 @@ class ParallelWorkspace(nn.Module):
         self.ignition_rate = float(ignition_rate)
         self.ignition_lambda = float(ignition_lambda)
         self.Ws = nn.Linear(d_model, 1) if self.ignition else None
+        self.ignition_eval_mode = "salience_topk"
+        self.ignition_eval_rate: float | None = None
+        self._ignition_eval_random_seed = 0
+        self._ignition_eval_random_counter = 0
         if self.Ws is not None:
             nn.init.normal_(self.Ws.weight, mean=0.0, std=0.01)
             nn.init.constant_(self.Ws.bias, math.log(self.ignition_rate / (1.0 - self.ignition_rate)))
@@ -226,9 +230,48 @@ class ParallelWorkspace(nn.Module):
         mean_probability = (
             (probability * valid).sum(-1) / counts.clamp_min(1)
         )
+        mode = self.ignition_eval_mode
+        if mode == "always_open":
+            fired = valid.to(probability.dtype)
+            return fired, fired
+        if mode == "always_closed":
+            fired = torch.zeros_like(probability)
+            return fired, fired
+        if mode == "random_topk":
+            generator = torch.Generator(device=probability.device)
+            generator.manual_seed(
+                int(self._ignition_eval_random_seed) + int(self._ignition_eval_random_counter)
+            )
+            self._ignition_eval_random_counter += 1
+            scores = torch.rand(
+                probability.shape, device=probability.device, generator=generator
+            )
+        elif mode == "salience_topk":
+            scores = probability
+        elif mode == "lowest_salience":
+            scores = -probability
+        else:
+            raise ValueError(f"unknown workspace ignition evaluation mode: {mode}")
+        if self.ignition_eval_rate is not None:
+            if not 0.0 <= self.ignition_eval_rate <= 1.0:
+                raise ValueError("ignition_eval_rate must be in [0, 1]")
+            # Use one exact token budget across the batch. Per-sequence rounding
+            # can drift from the requested rate for short or padded examples.
+            flat_valid = valid.reshape(-1)
+            flat_scores = scores.masked_fill(~valid, float("-inf")).reshape(-1)
+            count = int(torch.round(
+                flat_valid.sum().float() * float(self.ignition_eval_rate)
+            ).item())
+            order = torch.argsort(flat_scores, descending=True, stable=True)
+            flat_fired = torch.zeros_like(flat_valid)
+            if count:
+                flat_fired[order[:count]] = True
+            fired = (flat_fired & flat_valid).reshape_as(valid).to(probability.dtype)
+            return fired, fired
+
         fire_counts = torch.round(mean_probability * counts).long()
         order = torch.argsort(
-            probability.masked_fill(~valid, float("-inf")),
+            scores.masked_fill(~valid, float("-inf")),
             dim=-1,
             descending=True,
             stable=True,
@@ -525,10 +568,11 @@ class ParallelWorkspace(nn.Module):
                 w = torch.zeros_like(w).scatter(-1, indices, values)
                 w = w / w.sum(-1, keepdim=True).clamp_min(torch.finfo(w.dtype).tiny)
             u = (torch.sigmoid(self.Wu(h)) * w).clamp(max=0.1)
+            # Ignition controls global access below; memory storage itself keeps
+            # updating so a sparse broadcast gate cannot starve the write path.
             if self.Ws is not None:
                 sal = torch.sigmoid(self.Ws(h).squeeze(-1))
                 gate, ignition_fired = self._ignition_gate(sal, valid_mask)
-                u = u * gate.unsqueeze(-1)
             if valid_mask is not None:  # padding never writes
                 u = u * valid_mask.unsqueeze(-1).to(u.dtype)
             c = _affine_scan(

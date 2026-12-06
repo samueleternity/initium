@@ -74,6 +74,10 @@ def _parse_args():
     parser.add_argument("--workspace-dependency-diagnostics",
                         action=argparse.BooleanOptionalAction, default=True,
                         help="compare validation bypass/shuffle loss and aggregate fixed-batch workspace usage diagnostics")
+    parser.add_argument(
+        "--workspace-ignition-controls", action="store_true",
+        help="at completion, compare salience-ranked, random, low-salience, open, and closed ignition gates",
+    )
     parser.add_argument("--modulation-pathway-diagnostics",
                         action=argparse.BooleanOptionalAction, default=True,
                         help="evaluate each active modulation target bypassed individually and all together")
@@ -878,6 +882,65 @@ def _module_diagnostics(module) -> dict[str, float]:
     return result
 
 
+def _evaluate_workspace_ignition_controls(
+    model, rows_by_batch, collator, device, *, evaluation_rate: float | None = None,
+):
+    """Compare ignition selection against matched-rate and open/closed controls."""
+    backbone = model.backbone
+    workspace = getattr(backbone, "parallel_workspace", None)
+    if workspace is None or workspace.Ws is None:
+        raise ValueError("workspace ignition controls require an ignition-enabled dense workspace")
+    if not rows_by_batch:
+        raise ValueError("workspace ignition controls require fixed text evaluation batches")
+
+    modes = (
+        "salience_topk", "random_topk", "lowest_salience", "always_open", "always_closed"
+    )
+    old_mode = workspace.ignition_eval_mode
+    old_rate = workspace.ignition_eval_rate
+    old_counter = workspace._ignition_eval_random_counter
+    old_bypass = backbone.workspace_eval_bypass
+    old_shuffle = backbone.workspace_eval_shuffle_readback
+    was_training = model.training
+    results = {}
+    try:
+        model.eval()
+        backbone.workspace_eval_bypass = False
+        backbone.workspace_eval_shuffle_readback = False
+        workspace.ignition_eval_rate = evaluation_rate
+        for mode in modes:
+            workspace.ignition_eval_mode = mode
+            workspace._ignition_eval_random_seed = 1701
+            workspace._ignition_eval_random_counter = 0
+            losses, diagnostics = [], []
+            with torch.inference_mode():
+                for rows in rows_by_batch:
+                    batch = collator.text(rows)
+                    output = model(batch["input_ids"].to(device))
+                    losses.append(float(causal_lm_loss(
+                        output.logits, batch["labels"].to(device)
+                    )))
+                    diagnostics.append(_module_diagnostics(workspace.last_diag))
+            diagnostic_names = set().union(*(row.keys() for row in diagnostics))
+            results[mode] = {
+                "text_loss": sum(losses) / max(len(losses), 1),
+                "examples": sum(len(rows) for rows in rows_by_batch),
+                "diagnostics": {
+                    name: sum(row[name] for row in diagnostics if name in row)
+                    / max(sum(name in row for row in diagnostics), 1)
+                    for name in sorted(diagnostic_names)
+                },
+            }
+    finally:
+        workspace.ignition_eval_mode = old_mode
+        workspace.ignition_eval_rate = old_rate
+        workspace._ignition_eval_random_counter = old_counter
+        backbone.workspace_eval_bypass = old_bypass
+        backbone.workspace_eval_shuffle_readback = old_shuffle
+        model.train(was_training)
+    return {"evaluation_rate": evaluation_rate, "modes": results}
+
+
 def _runtime_diagnostics(model, trainer, device) -> dict:
     backbone = model.backbone
     modulation = getattr(backbone, "modulation_head", None)
@@ -1511,6 +1574,30 @@ def main():
                     "event": "final_evaluation",
                     "validation": validation_metrics,
                 }, sort_keys=True) + "\n")
+    if args.workspace_ignition_controls:
+        control_rows = workspace_diagnostic_rows
+        if control_rows is None:
+            text_stream = validation_streams.get("text")
+            if text_stream is None:
+                raise ValueError("ignition controls require a text validation stream")
+            stream_state = text_stream.state_dict()
+            try:
+                control_rows = [
+                    text_stream.next_batch() for _ in range(args.evaluation_batches)
+                ]
+            finally:
+                text_stream.load_state_dict(stream_state)
+        control_report = _evaluate_workspace_ignition_controls(
+            model, control_rows[:args.evaluation_batches], collator, device
+        )
+        control_report["step"] = trainer.step_index
+        control_path = args.output_dir / "workspace_ignition_controls.json"
+        control_path.write_text(json.dumps(control_report, indent=2) + "\n", encoding="utf-8")
+        print(
+            "workspace ignition controls="
+            + json.dumps(control_report, sort_keys=True),
+            flush=True,
+        )
     data_state = {name: stream.state_dict() for name, stream in streams.items()}
     data_state.update({f"validation_{name}": stream.state_dict()
                        for name, stream in validation_streams.items()})

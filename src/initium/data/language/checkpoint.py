@@ -128,6 +128,52 @@ def save_checkpoint(path, *, model, optimizer, step: int, config: dict,
             os.remove(temp_name)
 
 
+def save_model_snapshot(path, *, model, step: int, config: dict,
+                        tokenizer_path: str | Path, validation_metrics: dict,
+                        weight_kind: str):
+    """Atomically save an inference-only best-weight snapshot."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "kind": "initium_language_model_snapshot",
+        "schema_version": 1,
+        "step": int(step),
+        "weight_kind": str(weight_kind),
+        "model": model.state_dict(),
+        "config": config,
+        "config_sha256": canonical_config_hash(config),
+        "tokenizer_sha256": file_sha256(tokenizer_path),
+        "validation_metrics": dict(validation_metrics),
+    }
+    fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    os.close(fd)
+    try:
+        torch.save(payload, temp_name)
+        os.replace(temp_name, target)
+    finally:
+        if os.path.exists(temp_name):
+            os.remove(temp_name)
+
+
+def load_model_snapshot(path, *, model, tokenizer_path: str | Path, map_location="cpu"):
+    """Load a best-weight snapshot without optimizer or data-stream state."""
+    payload = torch.load(path, map_location=map_location, weights_only=False)
+    if payload.get("kind") != "initium_language_model_snapshot" or payload.get("schema_version") != 1:
+        raise ValueError("unsupported language model snapshot")
+    saved_config = payload.get("config", {})
+    if payload.get("config_sha256") not in {
+        _strict_config_hash(saved_config), canonical_config_hash(saved_config)
+    }:
+        raise ValueError("snapshot config fingerprint is invalid")
+    if payload.get("tokenizer_sha256") != file_sha256(tokenizer_path):
+        raise ValueError("tokenizer differs from model snapshot tokenizer")
+    _validate_model_state_compatibility(payload["model"], model)
+    model.load_state_dict(payload["model"])
+    return {"step": int(payload["step"]), "weight_kind": payload["weight_kind"],
+            "validation_metrics": payload.get("validation_metrics", {}),
+            "config": saved_config}
+
+
 def load_checkpoint(path, *, model, optimizer, config: dict, tokenizer_path: str | Path,
                     scheduler=None, map_location="cpu") -> dict:
     payload = torch.load(path, map_location=map_location, weights_only=False)

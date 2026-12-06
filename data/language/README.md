@@ -287,3 +287,42 @@ held-out paraphrases, unseen entities/combinations, and action outcomes.
 Keep train/validation/test ids disjoint; reserve test data for final reporting.
 Add contamination scans for every external evaluation set and preserve source
 license records. JEPA alignment is only one metric, never the model score.
+
+## Training comparisons and checkpoints
+
+Text validation uses a seeded panel controlled by `fixed_evaluation_batches`
+(default 128). Every evaluation reuses the same windows and aggregates summed
+token loss over valid next-token targets, so `text_loss` can be compared across
+steps. Workspace full, bypass, and shuffle scores use this same panel. Other
+objective validation streams remain separate. The more expensive workspace
+and modulation diagnostics run every `workspace_diagnostic_every` steps
+(default 5,000). The panel seed is recorded in `resolved_config.json`.
+
+The runner writes `latest.pt` as the resumable training checkpoint,
+`best.pt` as the raw-weight snapshot with the lowest fixed-panel text loss, and
+`best_ema.pt` as the lowest-loss EMA-weight snapshot. Best snapshots are
+inference-only; use `latest.pt` to resume optimizer and data-stream state. The
+snapshot loader is `load_model_snapshot()` in `checkpoint.py`. A candidate must
+improve by `best_min_improvement` (default 0.005) before the snapshot is
+replaced. Raw and EMA scores are both written to `evaluations.jsonl`.
+
+`text_tokens_seen` counts input token positions presented to the text objective,
+including repeated sampled windows. `train_corpus_passes` is this count divided
+by the manifest's train-token count; it is a corpus-equivalent exposure measure,
+not a unique-token count. Both are checkpointed and restored on resume.
+
+The default schedule is warmup, stable learning rate, then a linear decay to
+`minimum_learning_rate`. `lr_decay_steps` sets the tail length. By default the
+tail begins `lr_decay_steps` before the configured run end; set the absolute
+`lr_decay_start_step` to branch a decay from a shared checkpoint independently
+of the cosine schedule's original horizon. `--lr-schedule cosine` retains the
+previous schedule. The default global clipping limit is 3.0; an optional
+`adaptive_grad_clip_factor` clips at that multiple of the running gradient-norm
+EMA. Logs include the active clip threshold and applied scale.
+
+Use `--profile-steps 50 --profile-warmup-steps 5` to write a CPU/CUDA Chrome
+trace under `OUTPUT_DIR/profiles`. Profiling is off by default. To compare
+workspace and null runs from one shared checkpoint, pass the same checkpoint to
+`--resume`, use separate output directories, and keep the data, token budget,
+and schedule identical. The null arm can add `--workspace-null`; the checkpoint
+continues to preserve the shared optimizer and stream state for both branches.

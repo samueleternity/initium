@@ -262,6 +262,9 @@ class LanguageRunConfig:
     batch_size: int = 16
     learning_rate: float = 3e-4
     minimum_learning_rate: float = 3e-5
+    lr_schedule: str = "warmup_stable_decay"
+    lr_decay_steps: int = 10_000
+    lr_decay_start_step: int | None = None
     adam_beta1: float = 0.9
     adam_beta2: float = 0.95
     accum_steps: int = 1
@@ -269,8 +272,13 @@ class LanguageRunConfig:
     warmup_steps: int = 1_000
     evaluate_every: int = 1_000
     evaluation_batches: int = 8
-    max_grad_norm: float = 1.0
+    max_grad_norm: float = 3.0
+    adaptive_grad_clip_factor: float | None = None
     log_every: int = 20
+    fixed_evaluation_batches: int = 128
+    workspace_diagnostic_every: int = 5_000
+    best_min_improvement: float = 0.005
+    ema_decay: float = 0.999
     workspace_kv_retrieval_weight: float = 0.1
     workspace_kv_candidate_answer_weight: float = 0.0
     workspace_kv_direct_answer_weight: float = 0.0
@@ -285,7 +293,8 @@ class LanguageRunConfig:
         if self.vocab_size < 320 or self.max_sequence_tokens < 2 or self.shard_tokens < 2:
             raise ValueError("vocab_size, max_sequence_tokens, and shard_tokens are too small")
         if min(self.hidden_size, self.batch_size, self.evaluate_every,
-               self.evaluation_batches, self.log_every) < 1:
+               self.evaluation_batches, self.fixed_evaluation_batches,
+               self.workspace_diagnostic_every, self.log_every) < 1:
             raise ValueError("model, batch, evaluation, and logging dimensions must be positive")
         if (not math.isfinite(self.learning_rate) or not math.isfinite(self.minimum_learning_rate)
                 or not math.isfinite(self.weight_decay) or not math.isfinite(self.max_grad_norm)
@@ -293,6 +302,21 @@ class LanguageRunConfig:
                 or self.minimum_learning_rate > self.learning_rate or self.weight_decay < 0
                 or self.max_grad_norm <= 0 or self.warmup_steps < 0):
             raise ValueError("learning rates must be positive and weight decay nonnegative")
+        if self.lr_schedule not in ("cosine", "warmup_stable_decay"):
+            raise ValueError("lr_schedule must be cosine or warmup_stable_decay")
+        if self.lr_decay_steps < 1 or (self.lr_decay_start_step is not None
+                                       and self.lr_decay_start_step < 0):
+            raise ValueError("LR decay steps must be positive and its start nonnegative")
+        if (self.lr_decay_start_step is not None
+                and self.lr_decay_start_step < self.warmup_steps):
+            raise ValueError("LR decay cannot start before warmup completes")
+        if (self.adaptive_grad_clip_factor is not None
+                and (not math.isfinite(self.adaptive_grad_clip_factor)
+                     or self.adaptive_grad_clip_factor <= 0)):
+            raise ValueError("adaptive gradient clip factor must be positive")
+        if (not math.isfinite(self.best_min_improvement) or self.best_min_improvement < 0
+                or not math.isfinite(self.ema_decay) or not 0 <= self.ema_decay < 1):
+            raise ValueError("best improvement must be nonnegative and EMA decay in [0, 1)")
         if (not 0.0 <= self.adam_beta1 < 1.0 or not 0.0 <= self.adam_beta2 < 1.0
                 or self.accum_steps < 1):
             raise ValueError("Adam betas must be in [0, 1) and accum_steps must be positive")
@@ -335,6 +359,8 @@ class LanguageRunConfig:
     @classmethod
     def load(cls, path: str | Path) -> "LanguageRunConfig":
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        # Config files predating the stable-then-decay schedule used cosine.
+        raw.setdefault("lr_schedule", "cosine")
         weights = LossWeights(**raw.pop("loss_weights", {}))
         architecture_raw = raw.pop("architecture", {})
         for key in ("neuromod_combine", "neuromod_groups", "modulation_targets",

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from contextlib import contextmanager
 from typing import Callable, Iterable
 
 import torch
@@ -28,6 +29,8 @@ class StepResult:
     clipped: bool = False
     gradient_gate_applied: bool = False
     loss_gate_applied: bool = False
+    clip_threshold: float | None = None
+    clip_scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -41,13 +44,83 @@ class AccumulatedBatches:
             raise ValueError("an accumulated optimizer step needs at least one microbatch")
 
 
+class ExponentialMovingAverage:
+    """EMA shadow of model state, swapped into the live model for evaluation."""
+
+    def __init__(self, model: nn.Module, decay: float = 0.999):
+        if not 0.0 <= decay < 1.0:
+            raise ValueError("EMA decay must be in [0, 1)")
+        self.decay = float(decay)
+        self.shadow = {name: value.detach().clone()
+                       for name, value in self._live_tensors(model).items()}
+
+    @staticmethod
+    def _live_tensors(model: nn.Module):
+        return {**dict(model.named_parameters()), **dict(model.named_buffers())}
+
+    @torch.no_grad()
+    def update(self, model: nn.Module):
+        state = self._live_tensors(model)
+        if state.keys() != self.shadow.keys():
+            raise ValueError("EMA model state no longer matches the shadow state")
+        for name, value in state.items():
+            shadow = self.shadow[name]
+            source = value.detach().to(device=shadow.device)
+            if shadow.is_floating_point() or shadow.is_complex():
+                shadow.lerp_(source.to(dtype=shadow.dtype), 1.0 - self.decay)
+            else:
+                shadow.copy_(source)
+
+    @torch.no_grad()
+    def reset(self, model: nn.Module):
+        state = self._live_tensors(model)
+        self.shadow = {name: value.detach().clone() for name, value in state.items()}
+
+    def state_dict(self):
+        return {"decay": self.decay, "shadow": dict(self.shadow)}
+
+    def load_state_dict(self, state):
+        if "shadow" in state:
+            self.decay = float(state["decay"])
+            state = state["shadow"]
+        if state.keys() != self.shadow.keys():
+            raise ValueError("saved EMA state does not match the current model")
+        self.shadow = {
+            name: value.detach().to(device=self.shadow[name].device,
+                                    dtype=self.shadow[name].dtype).clone()
+            for name, value in state.items()
+        }
+
+    @contextmanager
+    def average_parameters(self, model: nn.Module):
+        """Temporarily swap EMA tensors with live tensors without a second backup."""
+        live_state = self._live_tensors(model)
+        if live_state.keys() != self.shadow.keys():
+            raise ValueError("EMA model state no longer matches the live model")
+        swapped = []
+        try:
+            with torch.no_grad():
+                for name, value in live_state.items():
+                    value.data, self.shadow[name] = self.shadow[name], value.data
+                    swapped.append(name)
+            yield
+        finally:
+            with torch.no_grad():
+                for name in reversed(swapped):
+                    value = live_state[name]
+                    value.data, self.shadow[name] = self.shadow[name], value.data
+
+
 class InterleavedTrainer:
     """Shared optimizer loop with LR modulation, gradient gates, and consolidation."""
 
     def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, *,
-                 weights: LossWeights = LossWeights(), grad_clip: float | None = 1.0,
+                 weights: LossWeights = LossWeights(), grad_clip: float | None = 3.0,
                  neuromodulator=None, base_lr: float = 3e-4, min_lr: float = 3e-5,
                  total_steps: int = 130_000, warmup_steps: int = 1_000,
+                 lr_schedule: str = "cosine", lr_decay_steps: int = 10_000,
+                 lr_decay_start_step: int | None = None,
+                 adaptive_clip_factor: float | None = None,
                  loss_outlier_gating: bool = False, gate_kappa: float = 2.0,
                  consolidation_lambda: float = 0.1, consolidation_enabled: bool = False,
                  gradient_gating: bool = False, modulation_alpha_warmup_steps: int = 3000,
@@ -57,6 +130,18 @@ class InterleavedTrainer:
         self.neuromodulator = neuromodulator
         self.base_lr, self.min_lr = float(base_lr), float(min_lr)
         self.total_steps, self.warmup_steps = int(total_steps), int(warmup_steps)
+        if lr_schedule not in ("cosine", "warmup_stable_decay"):
+            raise ValueError("lr_schedule must be cosine or warmup_stable_decay")
+        if lr_decay_steps < 1:
+            raise ValueError("lr_decay_steps must be positive")
+        self.lr_schedule = lr_schedule
+        self.lr_decay_steps = int(lr_decay_steps)
+        self.lr_decay_start_step = (
+            int(lr_decay_start_step) if lr_decay_start_step is not None
+            else max(self.warmup_steps, self.total_steps - self.lr_decay_steps)
+        )
+        self.adaptive_clip_factor = adaptive_clip_factor
+        self.grad_norm_ema: float | None = None
         self.loss_outlier_gating, self.gate_kappa = loss_outlier_gating, float(gate_kappa)
         self.consolidation_lambda = float(consolidation_lambda)
         self.consolidation_enabled = consolidation_enabled
@@ -82,6 +167,12 @@ class InterleavedTrainer:
     def _scheduled_lr(self, step: int) -> float:
         if self.warmup_steps and step < self.warmup_steps:
             return self.base_lr * (step + 1) / self.warmup_steps
+        if self.lr_schedule == "warmup_stable_decay":
+            if step < self.lr_decay_start_step:
+                return self.base_lr
+            progress = min(max(step - self.lr_decay_start_step, 0), self.lr_decay_steps)
+            progress /= self.lr_decay_steps
+            return self.base_lr + (self.min_lr - self.base_lr) * progress
         progress = min(max(step - self.warmup_steps, 0), max(self.total_steps - self.warmup_steps, 1))
         progress /= max(self.total_steps - self.warmup_steps, 1)
         return self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (1 + math.cos(math.pi * progress))
@@ -135,6 +226,7 @@ class InterleavedTrainer:
 
     def state_dict(self):
         return {"step_index": self.step_index,
+                "grad_norm_ema": self.grad_norm_ema,
                 "consolidation_anchor": self.consolidation_anchor,
                 "consolidation_importance": self.consolidation_importance,
                 "neuromodulator": self.neuromodulator.state_dict() if self.neuromodulator else None,
@@ -143,6 +235,7 @@ class InterleavedTrainer:
 
     def load_state_dict(self, state):
         self.step_index = int(state["step_index"])
+        self.grad_norm_ema = state.get("grad_norm_ema")
         parameters = dict(self.model.named_parameters())
         self.consolidation_anchor = {
             name: value.to(parameters[name].device)
@@ -276,11 +369,15 @@ class InterleavedTrainer:
                     "parameter_rms_after": None,
                     "gradient_present": float(grad is not None),
                 }
-        clipped = self.grad_clip is not None and grad_norm_value > self.grad_clip
+        clip_threshold = self.grad_clip
+        if self.adaptive_clip_factor is not None and self.grad_norm_ema is not None:
+            clip_threshold = self.adaptive_clip_factor * self.grad_norm_ema
+        clipped = clip_threshold is not None and grad_norm_value > clip_threshold
         gradient_gate_applied = False
         loss_gate_applied = False
-        if self.grad_clip is not None:
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip)
+        if clip_threshold is not None:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), clip_threshold)
+        clip_scale = min(clip_threshold / max(grad_norm_value, 1e-12), 1.0) if clip_threshold else 1.0
         if self.neuromodulator and self.gradient_gating:
             if (self.neuromodulator.gn_ema is not None
                     and grad_norm_value > self.gate_kappa * max(self.neuromodulator.gn_ema, 1e-8)):
@@ -306,6 +403,10 @@ class InterleavedTrainer:
                     if grad is not None else None
                 )
         self.optimizer.step()
+        self.grad_norm_ema = (
+            grad_norm_value if self.grad_norm_ema is None
+            else 0.98 * self.grad_norm_ema + 0.02 * grad_norm_value
+        )
         if capture_workspace_parameters:
             for name, parameter in self.model.named_parameters():
                 if name not in workspace_parameter_stats:
@@ -344,6 +445,8 @@ class InterleavedTrainer:
             grad_norm=grad_norm_value, clipped=clipped,
             gradient_gate_applied=gradient_gate_applied,
             loss_gate_applied=loss_gate_applied,
+            clip_threshold=clip_threshold,
+            clip_scale=clip_scale,
         )
 
     def train(self, batches: Iterable[dict[str, object]],

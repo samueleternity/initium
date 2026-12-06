@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import random
 import time
@@ -12,7 +13,12 @@ import time
 import torch
 
 from initium.data.language.batch_stream import JsonlBatchStream
-from initium.data.language.checkpoint import load_checkpoint, save_checkpoint, file_sha256
+from initium.data.language.checkpoint import (
+    file_sha256,
+    load_checkpoint,
+    save_checkpoint,
+    save_model_snapshot,
+)
 from initium.data.language.collators import LanguageCollator
 from initium.data.language.config import ArchitectureConfig, LanguageRunConfig, LossWeights
 from initium.data.language.dialogue import Dialogue, DialogueTurn, encode_dialogue
@@ -28,7 +34,11 @@ from initium.data.language.objectives import (
 )
 from initium.data.language.packed_stream import PackedTokenBatchStream
 from initium.data.language.tokenizer import load_tokenizer
-from initium.data.language.trainer import AccumulatedBatches, InterleavedTrainer
+from initium.data.language.trainer import (
+    AccumulatedBatches,
+    ExponentialMovingAverage,
+    InterleavedTrainer,
+)
 from initium.data.language.workspace_key_value import (
     answer_accuracy as workspace_kv_answer_accuracy,
     candidate_answer_metrics as workspace_kv_candidate_answer_metrics,
@@ -59,12 +69,22 @@ def _parse_args():
     parser.add_argument("--hidden-size", type=int)
     parser.add_argument("--learning-rate", "--lr", dest="learning_rate", type=float)
     parser.add_argument("--minimum-learning-rate", "--lr-min", dest="minimum_learning_rate", type=float)
+    parser.add_argument("--lr-schedule", choices=("cosine", "warmup_stable_decay"))
+    parser.add_argument("--lr-decay-steps", type=int)
+    parser.add_argument("--lr-decay-start-step", type=int,
+                        help="absolute optimizer step when warmup-stable-decay begins")
     parser.add_argument("--weight-decay", type=float)
     parser.add_argument("--adam-beta1", type=float)
     parser.add_argument("--adam-beta2", type=float)
     parser.add_argument("--warmup-steps", type=int)
     parser.add_argument("--evaluate-every", type=int)
     parser.add_argument("--evaluation-batches", type=int)
+    parser.add_argument("--fixed-evaluation-batches", type=int,
+                        help="seeded text windows reused for comparable text and workspace scores")
+    parser.add_argument("--workspace-diagnostic-every", type=int,
+                        help="optimizer-step interval for the multi-pass workspace diagnostics")
+    parser.add_argument("--best-min-improvement", type=float)
+    parser.add_argument("--ema-decay", type=float)
     parser.add_argument("--evaluation-log-every", type=int,
                         help="write evaluation metrics this often; must be a multiple of --evaluate-every")
     parser.add_argument("--evaluation-logging", action=argparse.BooleanOptionalAction, default=True,
@@ -87,11 +107,19 @@ def _parse_args():
     parser.add_argument("--context-diagnostic-batches", type=int,
                         help="fixed validation batches used by context-use diagnostics; defaults to evaluation-batches")
     parser.add_argument("--max-grad-norm", type=float)
+    parser.add_argument("--adaptive-grad-clip-factor", type=float,
+                        help="clip at this multiple of the running gradient-norm EMA")
     parser.add_argument("--log-every", type=int)
     parser.add_argument(
         "--collapse-diagnostics-every", type=int, default=0,
         help="capture workspace parameter/gradient/update diagnostics every N optimizer steps; 0 disables",
     )
+    parser.add_argument("--profile-steps", type=int, default=0,
+                        help="capture this many optimizer steps with torch.profiler; 0 disables")
+    parser.add_argument("--profile-warmup-steps", type=int, default=5,
+                        help="unrecorded optimizer steps before the profiler capture")
+    parser.add_argument("--profile-dir", type=Path,
+                        help="trace output directory; defaults to OUTPUT_DIR/profiles")
     parser.add_argument("--total-steps", type=int)
     parser.add_argument("--checkpoint-every", type=int)
     parser.add_argument("--consolidation-anchor-every", type=int,
@@ -421,10 +449,16 @@ def _apply_cli_overrides(config, args):
         "tokenizer_path": "tokenizer_path", "vocab_size": "vocab_size",
         "hidden_size": "hidden_size", "batch_size": "batch_size",
         "learning_rate": "learning_rate", "minimum_learning_rate": "minimum_learning_rate",
+        "lr_schedule": "lr_schedule", "lr_decay_steps": "lr_decay_steps",
+        "lr_decay_start_step": "lr_decay_start_step",
         "weight_decay": "weight_decay", "adam_beta1": "adam_beta1", "adam_beta2": "adam_beta2",
         "accum_steps": "accum_steps", "warmup_steps": "warmup_steps",
         "evaluate_every": "evaluate_every", "evaluation_batches": "evaluation_batches",
-        "max_grad_norm": "max_grad_norm", "log_every": "log_every",
+        "fixed_evaluation_batches": "fixed_evaluation_batches",
+        "workspace_diagnostic_every": "workspace_diagnostic_every",
+        "best_min_improvement": "best_min_improvement", "ema_decay": "ema_decay",
+        "max_grad_norm": "max_grad_norm", "adaptive_grad_clip_factor": "adaptive_grad_clip_factor",
+        "log_every": "log_every",
         "max_sequence_tokens": "max_sequence_tokens",
         "workspace_kv_retrieval_weight": "workspace_kv_retrieval_weight",
         "workspace_kv_candidate_answer_weight": "workspace_kv_candidate_answer_weight",
@@ -594,32 +628,117 @@ def _forward_loss(model, collator, tokenizer, device, objective, rows, *, split=
     raise ValueError(f"unknown objective {objective!r}")
 
 
-def _evaluate_objectives(model, streams, collator, tokenizer, device, batches: int):
+def _evaluate_fixed_text_loss(model, rows_by_batch, collator, device):
+    """Return token-weighted loss over an unchanged panel of text windows."""
+    was_training = model.training
+    total_loss, total_tokens = 0.0, 0
+    try:
+        model.eval()
+        with torch.inference_mode():
+            for rows in rows_by_batch:
+                batch = collator.text(rows)
+                input_ids = batch["input_ids"].to(device)
+                labels = batch["labels"].to(device)
+                token_count = int(labels[:, 1:].ne(-100).sum().item())
+                if token_count == 0:
+                    continue
+                hidden, _ = model.encode(input_ids)
+                loss = chunked_lm_loss(hidden, model.output_weight(), labels)
+                model.pop_modulation_aux_loss()
+                total_loss += float(loss) * token_count
+                total_tokens += token_count
+    finally:
+        model.train(was_training)
+    if total_tokens == 0:
+        raise ValueError("fixed text validation panel contains no scored next-token targets")
+    return total_loss / max(total_tokens, 1), total_tokens
+
+
+def _evaluate_objectives(model, streams, collator, tokenizer, device, batches: int,
+                         fixed_text_rows=None):
+    was_training = model.training
     model.eval()
     metrics = {}
-    with torch.inference_mode():
-        for objective, stream in streams.items():
-            values = []
-            task_diagnostics = []
-            for _ in range(batches):
-                rows = stream.next_batch()
-                bundle = _forward_loss(model, collator, tokenizer, device, objective, rows,
-                                       split="validation")
-                value = getattr(bundle, objective)
-                if value is not None:
-                    values.append(float(value))
-                    if objective == "workspace_kv":
-                        task_diagnostics.append(_module_diagnostics(
-                            getattr(model.backbone.parallel_workspace, "last_diag", {})
-                        ))
-            metrics[f"{objective}_loss"] = sum(values) / max(len(values), 1)
-            if task_diagnostics:
-                names = set().union(*(row.keys() for row in task_diagnostics))
-                for name in names:
-                    observed = [row[name] for row in task_diagnostics if name in row]
-                    if observed:
-                        metrics[f"{name}"] = sum(observed) / len(observed)
-    model.train()
+    if fixed_text_rows is not None:
+        text_loss, text_tokens = _evaluate_fixed_text_loss(
+            model, fixed_text_rows, collator, device
+        )
+        metrics["text_loss"] = text_loss
+        metrics["text_loss_tokens"] = text_tokens
+    try:
+        with torch.inference_mode():
+            for objective, stream in streams.items():
+                if objective == "text" and fixed_text_rows is not None:
+                    continue
+                values = []
+                task_diagnostics = []
+                for _ in range(batches):
+                    rows = stream.next_batch()
+                    bundle = _forward_loss(model, collator, tokenizer, device, objective, rows,
+                                           split="validation")
+                    value = getattr(bundle, objective)
+                    if value is not None:
+                        values.append(float(value))
+                        if objective == "workspace_kv":
+                            task_diagnostics.append(_module_diagnostics(
+                                getattr(model.backbone.parallel_workspace, "last_diag", {})
+                            ))
+                metrics[f"{objective}_loss"] = sum(values) / max(len(values), 1)
+                if task_diagnostics:
+                    names = set().union(*(row.keys() for row in task_diagnostics))
+                    for name in names:
+                        observed = [row[name] for row in task_diagnostics if name in row]
+                        if observed:
+                            metrics[name] = sum(observed) / len(observed)
+    finally:
+        model.train(was_training)
+    return metrics
+
+
+def _update_best_snapshot(path, model, *, score, best_score, min_improvement,
+                          step, config, tokenizer_path, validation_metrics,
+                          weight_kind, ema=None):
+    if not math.isfinite(float(score)):
+        return best_score, False
+    if score >= best_score - min_improvement:
+        return best_score, False
+    if ema is None:
+        save_model_snapshot(
+            path, model=model, step=step, config=config, tokenizer_path=tokenizer_path,
+            validation_metrics=validation_metrics, weight_kind=weight_kind,
+        )
+    else:
+        with ema.average_parameters(model):
+            save_model_snapshot(
+                path, model=model, step=step, config=config, tokenizer_path=tokenizer_path,
+                validation_metrics=validation_metrics, weight_kind=weight_kind,
+            )
+    return float(score), True
+
+
+def _evaluate_validation(model, validation_streams, collator, tokenizer, device, *,
+                         evaluation_batches, fixed_text_rows, workspace_rows,
+                         workspace_diagnostics, workspace_kv_rows, ema):
+    metrics = _evaluate_objectives(
+        model, validation_streams, collator, tokenizer, device, evaluation_batches,
+        fixed_text_rows=fixed_text_rows,
+    )
+    if workspace_diagnostics and workspace_rows is not None:
+        metrics.update(_evaluate_workspace_dependency(
+            model, validation_streams["text"], collator, device,
+            len(workspace_rows), fixed_rows=workspace_rows,
+        ))
+    if workspace_kv_rows is not None:
+        metrics.update(_evaluate_workspace_kv_dependency(
+            model, workspace_kv_rows, collator, tokenizer, device
+        ))
+    if ema is not None and fixed_text_rows is not None:
+        with ema.average_parameters(model):
+            ema_loss, ema_tokens = _evaluate_fixed_text_loss(
+                model, fixed_text_rows, collator, device
+            )
+        metrics["ema_text_loss"] = ema_loss
+        metrics["ema_text_loss_tokens"] = ema_tokens
     return metrics
 
 
@@ -648,14 +767,16 @@ def _evaluate_workspace_dependency(
         ):
             backbone.workspace_eval_bypass = bypass
             backbone.workspace_eval_shuffle_readback = shuffle
-            losses = []
+            total_loss, total_tokens = 0.0, 0
             with torch.inference_mode():
                 for rows in rows_by_batch:
                     batch = collator.text(rows)
                     output = model(batch["input_ids"].to(device))
-                    losses.append(float(causal_lm_loss(
-                        output.logits, batch["labels"].to(device)
-                    )))
+                    labels = batch["labels"].to(device)
+                    token_count = int(labels[:, 1:].ne(-100).sum().item())
+                    if token_count:
+                        total_loss += float(causal_lm_loss(output.logits, labels)) * token_count
+                        total_tokens += token_count
                     if label == "full":
                         diagnostics = dict(getattr(parallel_workspace, "last_diag", {}))
                         broadcast_diagnostics = getattr(
@@ -667,7 +788,7 @@ def _evaluate_workspace_dependency(
                             for key, value in broadcast_diagnostics.items()
                         })
                         full_workspace_diagnostics.append(_module_diagnostics(diagnostics))
-            values[f"workspace_{label}_text_loss"] = sum(losses) / max(len(losses), 1)
+            values[f"workspace_{label}_text_loss"] = total_loss / max(total_tokens, 1)
     finally:
         backbone.workspace_eval_bypass = old_bypass
         backbone.workspace_eval_shuffle_readback = old_shuffle
@@ -1052,13 +1173,19 @@ def main():
     config = _apply_cli_overrides(LanguageRunConfig.load(args.config), args)
     architecture = config.architecture
     for name in ("batch_size", "hidden_size", "learning_rate", "minimum_learning_rate",
+                 "lr_schedule", "lr_decay_steps", "lr_decay_start_step",
                  "adam_beta1", "adam_beta2", "accum_steps",
                  "weight_decay", "warmup_steps", "evaluate_every", "evaluation_batches",
-                 "max_grad_norm", "log_every", "max_sequence_tokens"):
+                 "fixed_evaluation_batches", "workspace_diagnostic_every",
+                 "best_min_improvement", "ema_decay",
+                 "max_grad_norm", "adaptive_grad_clip_factor", "log_every",
+                 "max_sequence_tokens"):
         setattr(args, name, getattr(config, name))
     if (args.batch_size < 1 or args.accum_steps < 1 or args.evaluate_every < 1
-            or args.evaluation_batches < 1):
+            or args.evaluation_batches < 1 or args.fixed_evaluation_batches < 1):
         raise SystemExit("batch size, accumulation, and evaluation intervals must be positive")
+    if args.profile_steps < 0 or args.profile_warmup_steps < 0:
+        raise SystemExit("profiler steps and warmup steps must be nonnegative")
     if args.context_diagnostic_batches is None:
         args.context_diagnostic_batches = args.evaluation_batches
     if args.context_diagnostic_batches < 1:
@@ -1106,9 +1233,10 @@ def main():
     elif token_format == "jsonl":
         train_shards = [corpus_root / p for p in manifest.get("shards", {}).get("train", [])]
         validation_shards = [corpus_root / p for p in manifest.get("shards", {}).get("validation", [])]
-        text_token_counts = {}
+        text_token_counts = manifest.get("token_counts", {})
     else:
         raise SystemExit(f"unsupported corpus token format {token_format!r}")
+    train_corpus_tokens = int(text_token_counts.get("train_tokens", 0) or 0)
     if not train_shards or not validation_shards:
         raise SystemExit("corpus manifest must contain train and validation token data")
     tokenizer_path = Path(config.tokenizer_path)
@@ -1146,6 +1274,8 @@ def main():
 
     available = [name for name, paths in sources.items()
                  if getattr(weights, name) > 0 and paths and all(Path(p).is_file() for p in paths)]
+    if "text" not in available:
+        raise SystemExit("language training requires an enabled text objective")
     sampling = {name: float(config.objective_sampling_weights.get(name, 0.0)) for name in available}
     if any(value < 0 for value in sampling.values()) or sum(sampling.values()) <= 0:
         raise SystemExit("active objectives need nonnegative sampling weights with positive total")
@@ -1194,6 +1324,9 @@ def main():
         neuromodulator=neuromodulator, base_lr=args.learning_rate,
         min_lr=args.minimum_learning_rate, total_steps=architecture.total_steps,
         warmup_steps=args.warmup_steps,
+        lr_schedule=args.lr_schedule, lr_decay_steps=args.lr_decay_steps,
+        lr_decay_start_step=args.lr_decay_start_step,
+        adaptive_clip_factor=args.adaptive_grad_clip_factor,
         loss_outlier_gating=(
             architecture.neuromod_loss_outlier_gating and "gate" in nm_arms
         ),
@@ -1204,6 +1337,7 @@ def main():
         modulation_alpha_warmup_steps=architecture.modulation_alpha_warmup_steps,
         workspace_diagnostics_every=args.collapse_diagnostics_every,
     )
+    ema = ExponentialMovingAverage(model, decay=args.ema_decay)
     if architecture.total_steps < 1 or architecture.checkpoint_every < 1:
         raise SystemExit("total_steps and checkpoint_every in the run config must be positive")
     input_hashes = {
@@ -1221,14 +1355,23 @@ def main():
         "corpus_manifest_sha256": file_sha256(manifest_path),
         "input_hashes": input_hashes,
         "validation_text_hashes": [file_sha256(path) for path in validation_shards],
+        "fixed_text_validation_seed": config.seed + 909 + available.index("text") * 41,
         "batch_size": args.batch_size, "hidden_size": args.hidden_size,
         "learning_rate": args.learning_rate, "minimum_learning_rate": args.minimum_learning_rate,
+        "lr_schedule": args.lr_schedule, "lr_decay_steps": args.lr_decay_steps,
+        "lr_decay_start_step": args.lr_decay_start_step,
+        "resolved_lr_decay_start_step": trainer.lr_decay_start_step,
         "adam_betas": [args.adam_beta1, args.adam_beta2],
         "accum_steps": args.accum_steps,
         "warmup_steps": args.warmup_steps, "weight_decay": args.weight_decay,
         "max_grad_norm": args.max_grad_norm,
+        "adaptive_grad_clip_factor": args.adaptive_grad_clip_factor,
         "evaluate_every": args.evaluate_every,
         "evaluation_batches": args.evaluation_batches,
+        "fixed_evaluation_batches": args.fixed_evaluation_batches,
+        "workspace_diagnostic_every": args.workspace_diagnostic_every,
+        "best_min_improvement": args.best_min_improvement,
+        "ema_decay": args.ema_decay,
         "device": str(device),
         "workspace_null": args.workspace_null,
         "carry_chunks": args.carry_chunks,
@@ -1242,11 +1385,18 @@ def main():
         "context_use_diagnostics": args.context_use_diagnostics,
         "context_diagnostic_batches": args.context_diagnostic_batches,
         "evaluation_batches": args.evaluation_batches,
+        "fixed_evaluation_batches": args.fixed_evaluation_batches,
+        "workspace_diagnostic_every": args.workspace_diagnostic_every,
+        "best_min_improvement": args.best_min_improvement,
+        "ema_decay": args.ema_decay,
         "log_every": args.log_every,
         "evaluation_log_every": args.evaluation_log_every,
         "evaluation_logging": args.evaluation_logging,
         "diagnostics_jsonl": args.diagnostics_jsonl,
         "collapse_diagnostics_every": args.collapse_diagnostics_every,
+        "profile_steps": args.profile_steps,
+        "profile_warmup_steps": args.profile_warmup_steps,
+        "profile_dir": str(args.profile_dir or (args.output_dir / "profiles")),
     }, indent=2) + "\n", encoding="utf-8")
     (args.output_dir / "resolved_config.json").write_text(
         json.dumps(run_config, indent=2) + "\n", encoding="utf-8"
@@ -1255,19 +1405,56 @@ def main():
         (args.output_dir / "evaluations.jsonl").write_text("", encoding="utf-8")
         diagnostics_path.write_text("", encoding="utf-8")
     checkpoint_path = args.output_dir / "latest.pt"
+    best_checkpoint_path = args.output_dir / "best.pt"
+    best_ema_checkpoint_path = args.output_dir / "best_ema.pt"
     saved_data_state = {}
     prior_validation = None
     pending_retention_drop = 0.0
     pending_lesson_event = False
+    text_tokens_seen = 0
+    text_token_history_complete = True
+    best_raw_validation = float("inf")
+    best_ema_validation = float("inf")
     if args.resume:
         resume = load_checkpoint(args.resume, model=model, optimizer=optimizer, config=run_config,
                                  tokenizer_path=tokenizer_path, map_location="cpu")
-        trainer.load_state_dict(resume["extra_state"]["trainer"])
+        extra_state = resume["extra_state"]
+        trainer.load_state_dict(extra_state["trainer"])
         saved_data_state = resume["data_state"]
-        prior_validation = resume["extra_state"].get("validation_loss")
-        saved_sampler_state = resume["extra_state"].get("sampler_rng")
-        pending_retention_drop = float(resume["extra_state"].get("pending_retention_drop", 0.0))
-        pending_lesson_event = bool(resume["extra_state"].get("pending_lesson_event", False))
+        prior_validation = extra_state.get("validation_loss")
+        saved_sampler_state = extra_state.get("sampler_rng")
+        pending_retention_drop = float(extra_state.get("pending_retention_drop", 0.0))
+        pending_lesson_event = bool(extra_state.get("pending_lesson_event", False))
+        saved_text_tokens_seen = extra_state.get("text_tokens_seen")
+        if saved_text_tokens_seen is None:
+            saved_text_stream = saved_data_state.get("text", {})
+            sampled_windows = saved_text_stream.get("windows_sampled")
+            text_token_history_complete = sampled_windows is not None
+            saved_text_tokens_seen = (
+                int(sampled_windows) * config.max_sequence_tokens
+                if token_format == "uint16-little-endian-flat-v1" and sampled_windows is not None
+                else 0
+            )
+        text_tokens_seen = int(saved_text_tokens_seen)
+        text_token_history_complete = bool(
+            extra_state.get("text_token_history_complete", text_token_history_complete)
+        )
+        if extra_state.get("ema") is not None:
+            ema.load_state_dict(extra_state["ema"])
+        else:
+            ema.reset(model)
+        if best_checkpoint_path.is_file():
+            best_snapshot = torch.load(best_checkpoint_path, map_location="cpu", weights_only=False)
+            best_raw_validation = float(
+                best_snapshot.get("validation_metrics", {}).get("text_loss", float("inf"))
+            )
+        if best_ema_checkpoint_path.is_file():
+            best_ema_snapshot = torch.load(
+                best_ema_checkpoint_path, map_location="cpu", weights_only=False
+            )
+            best_ema_validation = float(
+                best_ema_snapshot.get("validation_metrics", {}).get("ema_text_loss", float("inf"))
+            )
     else:
         saved_sampler_state = None
 
@@ -1294,34 +1481,45 @@ def main():
                          if workspace_kv_root else []),
     }
     validation_streams = {}
+    validation_seeds = {}
     for i, name in enumerate(available):
+        validation_seed = config.seed + 909 + i * 41
+        validation_seeds[name] = validation_seed
         if name == "text" and token_format == "uint16-little-endian-flat-v1":
             validation_streams[name] = _text_batches(
                 validation_paths[name][0], int(text_token_counts["validation_tokens"]),
-                args.batch_size, config.max_sequence_tokens, config.seed + 909 + i * 41,
+                args.batch_size, config.max_sequence_tokens, validation_seed,
                 saved_data_state.get("validation_text"),
                 eos_id=eos_id,
             )
         else:
             validation_streams[name] = _batches(
-                validation_paths[name], args.batch_size, config.seed + 909 + i * 41,
+                validation_paths[name], args.batch_size, validation_seed,
                 saved_data_state.get(f"validation_{name}"), split="validation",
             )
+    fixed_text_rows = None
+    if "text" in validation_streams:
+        text_validation_seed = validation_seeds["text"]
+        if token_format == "uint16-little-endian-flat-v1":
+            fixed_text_stream = _text_batches(
+                validation_paths["text"][0], int(text_token_counts["validation_tokens"]),
+                args.batch_size, config.max_sequence_tokens, text_validation_seed,
+                eos_id=eos_id,
+            )
+        else:
+            fixed_text_stream = _batches(
+                validation_paths["text"], args.batch_size, text_validation_seed,
+                split="validation",
+            )
+        fixed_text_rows = [
+            fixed_text_stream.next_batch() for _ in range(args.fixed_evaluation_batches)
+        ]
     workspace_diagnostic_rows = None
     if "text" in validation_streams and (
         args.workspace_dependency_diagnostics or args.modulation_pathway_diagnostics
         or args.context_use_diagnostics
     ):
-        text_validation_stream = validation_streams["text"]
-        validation_state = text_validation_stream.state_dict()
-        workspace_diagnostic_rows = [
-            text_validation_stream.next_batch() for _ in range(max(
-                args.evaluation_batches if (args.workspace_dependency_diagnostics
-                                            or args.modulation_pathway_diagnostics) else 0,
-                args.context_diagnostic_batches if args.context_use_diagnostics else 0,
-            ))
-        ]
-        text_validation_stream.load_state_dict(validation_state)
+        workspace_diagnostic_rows = fixed_text_rows
     workspace_kv_diagnostic_rows = None
     if (args.workspace_kv_dependency_diagnostics
             and "workspace_kv" in validation_streams):
@@ -1344,6 +1542,38 @@ def main():
     last_evaluated_step = None
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
+
+    profiler = None
+    profiler_finished = False
+    profiler_optimizer_steps = 0
+    profile_dir = args.profile_dir or (args.output_dir / "profiles")
+    if args.profile_steps:
+        profile_dir.mkdir(parents=True, exist_ok=True)
+
+        def save_profile_trace(trace):
+            trace_path = profile_dir / f"train_step_{trace.step_num}.json"
+            trace.export_chrome_trace(str(trace_path))
+            print(f"profiler trace written to {trace_path}", flush=True)
+
+        activities = [torch.profiler.ProfilerActivity.CPU]
+        if device.type == "cuda":
+            activities.append(torch.profiler.ProfilerActivity.CUDA)
+        profiler = torch.profiler.profile(
+            activities=activities,
+            schedule=torch.profiler.schedule(
+                wait=0, warmup=args.profile_warmup_steps,
+                active=args.profile_steps, repeat=1,
+            ),
+            on_trace_ready=save_profile_trace,
+            record_shapes=True,
+            profile_memory=True,
+        )
+        profiler.start()
+        print(
+            f"profiling optimizer steps={args.profile_steps} warmup={args.profile_warmup_steps} "
+            f"trace_dir={profile_dir}",
+            flush=True,
+        )
 
     while trainer.step_index < architecture.total_steps:
         names = list(streams)
@@ -1368,15 +1598,18 @@ def main():
             lesson_event=pending_lesson_event,
             eval_signals=eval_signals,
         )
+        ema.update(model)
         pending_retention_drop, pending_lesson_event = 0.0, False
         window_steps += 1
         if objective == "text":
             text_microbatches = rows.batches if isinstance(rows, AccumulatedBatches) else (rows,)
-            window_text_tokens += sum(
+            observed_text_tokens = sum(
                 len(row["input_ids"])
                 for microbatch in text_microbatches
                 for row in microbatch
             )
+            window_text_tokens += observed_text_tokens
+            text_tokens_seen += observed_text_tokens
         if result.step % args.log_every == 0:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
@@ -1385,15 +1618,23 @@ def main():
             memory = runtime_diag.get("cuda_memory_mb", {})
             steps_per_second = window_steps / elapsed
             eta_hours = max(architecture.total_steps - result.step, 0) / max(steps_per_second, 1e-9) / 3600
+            corpus_pass_summary = (
+                f" train_corpus_passes={text_tokens_seen / train_corpus_tokens:.4f}"
+                if train_corpus_tokens and text_token_history_complete else ""
+            )
             rate_summary = (
                 f" optimizer_steps/s={steps_per_second:.2f}"
                 f" text_tokens/s={window_text_tokens / elapsed:.0f}"
+                f" text_tokens_seen={text_tokens_seen}{corpus_pass_summary}"
+                f" token_history_complete={int(text_token_history_complete)}"
                 f" ETA_hours={eta_hours:.1f}"
             )
             components = " ".join(f"{name}={value:.4f}" for name, value in result.components.items())
             diag_parts = [
                 f"grad_norm={result.grad_norm:.4g}",
                 f"clipped={int(result.clipped)}",
+                f"clip_limit={result.clip_threshold if result.clip_threshold is not None else 0:.4g}",
+                f"clip_scale={result.clip_scale:.4g}",
                 f"grad_gate={int(result.gradient_gate_applied)}",
                 f"loss_gate={int(result.loss_gate_applied)}",
             ]
@@ -1464,7 +1705,16 @@ def main():
                         "step": result.step, "objective": objective, "loss": result.loss,
                         "components": result.components, "optimizer_steps_per_second": steps_per_second,
                         "text_token_positions_per_second": window_text_tokens / elapsed,
+                        "text_tokens_seen": text_tokens_seen,
+                        "text_token_history_complete": text_token_history_complete,
+                        "train_corpus_tokens": train_corpus_tokens or None,
+                        "train_corpus_passes": (
+                            text_tokens_seen / train_corpus_tokens
+                            if train_corpus_tokens and text_token_history_complete else None
+                        ),
                         "gradient_norm": result.grad_norm, "clipped": result.clipped,
+                        "clip_threshold": result.clip_threshold,
+                        "clip_scale": result.clip_scale,
                         "gradient_gate_applied": result.gradient_gate_applied,
                         "loss_gate_applied": result.loss_gate_applied,
                         **runtime_diag,
@@ -1479,18 +1729,43 @@ def main():
         if evaluate_now:
             last_evaluated_step = result.step
             eval_started = time.perf_counter()
-            validation_metrics = _evaluate_objectives(model, validation_streams, collator,
-                                                      tokenizer, device, args.evaluation_batches)
-            if args.workspace_dependency_diagnostics and "text" in validation_streams:
-                workspace_metrics = _evaluate_workspace_dependency(
-                    model, validation_streams["text"], collator, device,
-                    args.evaluation_batches, fixed_rows=workspace_diagnostic_rows,
-                )
-                validation_metrics.update(workspace_metrics)
-            if workspace_kv_diagnostic_rows is not None:
-                validation_metrics.update(_evaluate_workspace_kv_dependency(
-                    model, workspace_kv_diagnostic_rows, collator, tokenizer, device
-                ))
+            diagnostics_now = (
+                (args.workspace_dependency_diagnostics or args.modulation_pathway_diagnostics)
+                and result.step % args.workspace_diagnostic_every == 0
+            )
+            validation_metrics = _evaluate_validation(
+                model, validation_streams, collator, tokenizer, device,
+                evaluation_batches=args.evaluation_batches,
+                fixed_text_rows=fixed_text_rows,
+                workspace_rows=workspace_diagnostic_rows,
+                workspace_diagnostics=(args.workspace_dependency_diagnostics and diagnostics_now),
+                workspace_kv_rows=workspace_kv_diagnostic_rows,
+                ema=ema,
+            )
+            validation_metrics["text_tokens_seen"] = text_tokens_seen
+            validation_metrics["text_token_history_complete"] = text_token_history_complete
+            validation_metrics["train_corpus_tokens"] = train_corpus_tokens or None
+            validation_metrics["train_corpus_passes"] = (
+                text_tokens_seen / train_corpus_tokens
+                if train_corpus_tokens and text_token_history_complete else None
+            )
+            best_raw_validation, raw_best_updated = _update_best_snapshot(
+                best_checkpoint_path, model, score=validation_metrics["text_loss"],
+                best_score=best_raw_validation, min_improvement=args.best_min_improvement,
+                step=result.step, config=run_config, tokenizer_path=tokenizer_path,
+                validation_metrics=validation_metrics, weight_kind="raw",
+            )
+            best_ema_validation, ema_best_updated = _update_best_snapshot(
+                best_ema_checkpoint_path, model, score=validation_metrics["ema_text_loss"],
+                best_score=best_ema_validation, min_improvement=args.best_min_improvement,
+                step=result.step, config=run_config, tokenizer_path=tokenizer_path,
+                validation_metrics=validation_metrics, weight_kind="ema",
+                ema=ema,
+            )
+            validation_metrics["best_raw_checkpoint_updated"] = raw_best_updated
+            validation_metrics["best_ema_checkpoint_updated"] = ema_best_updated
+            validation_metrics["best_raw_text_loss"] = best_raw_validation
+            validation_metrics["best_ema_text_loss"] = best_ema_validation
             validation_loss = validation_metrics.get("text_loss")
             if validation_loss is not None:
                 retention_drop = (
@@ -1508,10 +1783,11 @@ def main():
                 pending_retention_drop = 0.0
                 pending_lesson_event = False
             if args.evaluation_logging and result.step % args.evaluation_log_every == 0:
-                if args.modulation_pathway_diagnostics and "text" in validation_streams:
+                if (args.modulation_pathway_diagnostics and diagnostics_now
+                        and "text" in validation_streams):
                     validation_metrics.update(_evaluate_modulation_pathways(
                         model, validation_streams["text"], collator, device,
-                        args.evaluation_batches, fixed_rows=workspace_diagnostic_rows,
+                        len(workspace_diagnostic_rows or ()), fixed_rows=workspace_diagnostic_rows,
                     ))
                 print(f"step={result.step} validation={json.dumps(validation_metrics, sort_keys=True)} "
                       f"retention_drop={retention_drop:.5f}", flush=True)
@@ -1522,6 +1798,13 @@ def main():
                         report.write(json.dumps({
                             "step": result.step, "event": "evaluation",
                             "validation": validation_metrics, "retention_drop": retention_drop,
+                            "text_tokens_seen": text_tokens_seen,
+                            "text_token_history_complete": text_token_history_complete,
+                            "train_corpus_tokens": train_corpus_tokens or None,
+                            "train_corpus_passes": (
+                                text_tokens_seen / train_corpus_tokens
+                                if train_corpus_tokens and text_token_history_complete else None
+                            ),
                         }, sort_keys=True) + "\n")
             window_eval_seconds += time.perf_counter() - eval_started
         if (trainer.consolidation_enabled
@@ -1538,24 +1821,67 @@ def main():
                                                               "validation_loss": prior_validation,
                                                               "sampler_rng": sampler_rng.getstate(),
                                                               "pending_retention_drop": pending_retention_drop,
-                                                              "pending_lesson_event": pending_lesson_event})
+                                                              "pending_lesson_event": pending_lesson_event,
+                                                              "text_tokens_seen": text_tokens_seen,
+                                                              "text_token_history_complete": text_token_history_complete,
+                                                              "best_raw_validation": best_raw_validation,
+                                                              "best_ema_validation": best_ema_validation,
+                                                              "ema": ema.state_dict()})
+        if profiler is not None and not profiler_finished:
+            profiler.step()
+            profiler_optimizer_steps += 1
+            if profiler_optimizer_steps >= args.profile_warmup_steps + args.profile_steps:
+                profiler.stop()
+                profiler_finished = True
+
+    if profiler is not None and not profiler_finished:
+        profiler.stop()
+        profiler_finished = True
+        if profiler_optimizer_steps < args.profile_warmup_steps + args.profile_steps:
+            print("training ended before the requested profiler window completed", flush=True)
 
     # A resumed run may already be at total_steps. Still evaluate that
     # checkpoint so inference-only changes can be measured without another
     # optimizer update.
-    if trainer.step_index > 0 and last_evaluated_step != trainer.step_index:
-        validation_metrics = _evaluate_objectives(
-            model, validation_streams, collator, tokenizer, device, args.evaluation_batches
+    final_diagnostic_due = (
+        (args.workspace_dependency_diagnostics or args.modulation_pathway_diagnostics)
+        and trainer.step_index % args.workspace_diagnostic_every != 0
+    )
+    if trainer.step_index > 0 and (
+        last_evaluated_step != trainer.step_index or final_diagnostic_due
+    ):
+        validation_metrics = _evaluate_validation(
+            model, validation_streams, collator, tokenizer, device,
+            evaluation_batches=args.evaluation_batches,
+            fixed_text_rows=fixed_text_rows,
+            workspace_rows=workspace_diagnostic_rows,
+            workspace_diagnostics=args.workspace_dependency_diagnostics,
+            workspace_kv_rows=workspace_kv_diagnostic_rows,
+            ema=ema,
         )
-        if args.workspace_dependency_diagnostics and "text" in validation_streams:
-            validation_metrics.update(_evaluate_workspace_dependency(
-                model, validation_streams["text"], collator, device,
-                args.evaluation_batches, fixed_rows=workspace_diagnostic_rows,
-            ))
-        if workspace_kv_diagnostic_rows is not None:
-            validation_metrics.update(_evaluate_workspace_kv_dependency(
-                model, workspace_kv_diagnostic_rows, collator, tokenizer, device
-            ))
+        best_raw_validation, raw_best_updated = _update_best_snapshot(
+            best_checkpoint_path, model, score=validation_metrics["text_loss"],
+            best_score=best_raw_validation, min_improvement=args.best_min_improvement,
+            step=trainer.step_index, config=run_config, tokenizer_path=tokenizer_path,
+            validation_metrics=validation_metrics, weight_kind="raw",
+        )
+        best_ema_validation, ema_best_updated = _update_best_snapshot(
+            best_ema_checkpoint_path, model, score=validation_metrics["ema_text_loss"],
+            best_score=best_ema_validation, min_improvement=args.best_min_improvement,
+            step=trainer.step_index, config=run_config, tokenizer_path=tokenizer_path,
+            validation_metrics=validation_metrics, weight_kind="ema", ema=ema,
+        )
+        validation_metrics["best_raw_checkpoint_updated"] = raw_best_updated
+        validation_metrics["best_ema_checkpoint_updated"] = ema_best_updated
+        validation_metrics["best_raw_text_loss"] = best_raw_validation
+        validation_metrics["best_ema_text_loss"] = best_ema_validation
+        validation_metrics["text_tokens_seen"] = text_tokens_seen
+        validation_metrics["text_token_history_complete"] = text_token_history_complete
+        validation_metrics["train_corpus_tokens"] = train_corpus_tokens or None
+        validation_metrics["train_corpus_passes"] = (
+            text_tokens_seen / train_corpus_tokens
+            if train_corpus_tokens and text_token_history_complete else None
+        )
         print(
             f"step={trainer.step_index} final_validation="
             f"{json.dumps(validation_metrics, sort_keys=True)}",
@@ -1573,6 +1899,13 @@ def main():
                     "step": trainer.step_index,
                     "event": "final_evaluation",
                     "validation": validation_metrics,
+                    "text_tokens_seen": text_tokens_seen,
+                    "text_token_history_complete": text_token_history_complete,
+                    "train_corpus_tokens": train_corpus_tokens or None,
+                    "train_corpus_passes": (
+                        text_tokens_seen / train_corpus_tokens
+                        if train_corpus_tokens and text_token_history_complete else None
+                    ),
                 }, sort_keys=True) + "\n")
     if args.workspace_ignition_controls:
         control_rows = workspace_diagnostic_rows
@@ -1606,7 +1939,12 @@ def main():
                     extra_state={"trainer": trainer.state_dict(), "validation_loss": prior_validation,
                                  "sampler_rng": sampler_rng.getstate(),
                                  "pending_retention_drop": pending_retention_drop,
-                                 "pending_lesson_event": pending_lesson_event})
+                                 "pending_lesson_event": pending_lesson_event,
+                                 "text_tokens_seen": text_tokens_seen,
+                                 "text_token_history_complete": text_token_history_complete,
+                                 "best_raw_validation": best_raw_validation,
+                                 "best_ema_validation": best_ema_validation,
+                                 "ema": ema.state_dict()})
     print(f"training complete at step {trainer.step_index}; checkpoint={checkpoint_path}", flush=True)
     if args.context_use_diagnostics and workspace_diagnostic_rows is not None:
         backbone = model.backbone

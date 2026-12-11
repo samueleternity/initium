@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
@@ -30,6 +32,8 @@ class ModulationHead(nn.Module):
         temporal_lam=0.0,
         route_dim=0,
         meta_responsiveness=False,
+        responsiveness_max_log_gain=0.5,
+        responsiveness_lambda=0.0,
     ):
         super().__init__()
         if source not in ("workspace", "backbone", "static"):
@@ -40,6 +44,8 @@ class ModulationHead(nn.Module):
         a.update(alphas or {})
         if a["a"] > 0.5:
             raise ValueError("alpha_A must be <= 0.5 (keeps A-scale s in ~[0.6, 1.65])")
+        if any(a[target] > 0.5 for target in ("B", "C", "D")):
+            raise ValueError("B/C/D modulation alphas must be <= 0.5 to keep 1+delta positive")
         self.mod_blocks = tuple(int(b) for b in mod_blocks)
         self.targets = tuple(targets)
         self.source = source
@@ -47,6 +53,13 @@ class ModulationHead(nn.Module):
         self.alphas = a
         self.lam, self.temporal_lam = float(lam), float(temporal_lam)
         self.meta_responsiveness = bool(meta_responsiveness)
+        self.responsiveness_max_log_gain = float(responsiveness_max_log_gain)
+        self.responsiveness_lambda = float(responsiveness_lambda)
+        if (not math.isfinite(self.responsiveness_max_log_gain)
+                or self.responsiveness_max_log_gain <= 0
+                or not math.isfinite(self.responsiveness_lambda)
+                or self.responsiveness_lambda < 0):
+            raise ValueError("responsiveness gain must be positive and its penalty nonnegative")
         self.alpha_scale = 1.0  # warmup multiplier, set by the trainer
         self.dims = {"dt": d_inner, "a": 1, "B": d_state, "C": d_state, "D": d_inner}
         keys = [f"{b}_{t}" for b in self.mod_blocks for t in self.targets]
@@ -88,9 +101,13 @@ class ModulationHead(nn.Module):
                         z = torch.cat((z, c.float()), dim=-1)
                 z = torch.tanh(self.trunk(z))
             rho = None
+            log_rho = None
             if self.responsiveness is not None:
                 context = r.float() if self.source == "workspace" else h.float()
-                rho = torch.exp(0.5 * torch.tanh(self.responsiveness(context)))
+                log_rho = self.responsiveness_max_log_gain * torch.tanh(
+                    self.responsiveness(context)
+                )
+                rho = torch.exp(log_rho)
             m2 = (
                 torch.ones(h.shape[:2], device=h.device)
                 if valid_mask is None
@@ -132,16 +149,45 @@ class ModulationHead(nn.Module):
                     v = u * (self.alphas[t] * self.alpha_scale)
                     if rho is not None:
                         v = v * rho
+                    if self.training:
+                        with torch.no_grad():
+                            vd = v.detach()
+                            diag[f"b{b}_{t}_effective_rms"] = (
+                                vd.square().sum() / (denom * vd.shape[-1])
+                            ).sqrt()
+                            diag[f"b{b}_{t}_effective_absmax"] = vd.abs().max()
                     d[t] = v.squeeze(-1) if t == "a" else v
                 result[b] = d
             if rho is not None and self.training:
-                with torch.no_grad():
-                    diag["responsiveness_rms"] = rho.detach().square().mean().sqrt()
-                    diag["responsiveness_saturation"] = (
-                        (rho.detach().log().abs() > 0.45).float().mean()
+                if self.responsiveness_lambda > 0:
+                    reg = reg + self.responsiveness_lambda * (
+                        (log_rho.squeeze(-1).square() * m2).sum() / denom
                     )
+                with torch.no_grad():
+                    rho_position = rho.detach().squeeze(-1)
+                    log_rho_position = log_rho.detach().squeeze(-1)
+                    diag["responsiveness_rms"] = (
+                        (rho_position.square() * m2).sum() / denom
+                    ).sqrt()
+                    diag["responsiveness_log_gain_rms"] = (
+                        (log_rho_position.square() * m2).sum() / denom
+                    ).sqrt()
+                    diag["responsiveness_saturation"] = (
+                        (log_rho_position.abs().gt(
+                            0.9 * self.responsiveness_max_log_gain
+                        ).float() * m2).sum() / denom
+                    )
+                    diag["responsiveness_mean"] = (
+                        (rho_position * m2).sum() / denom
+                    )
+                    diag["responsiveness_max"] = rho_position.masked_fill(
+                        m2 == 0, float("-inf")
+                    ).max()
             if self.training:
-                self._aux = reg if (self.lam > 0 or self.temporal_lam > 0) else None
+                self._aux = reg if (
+                    self.lam > 0 or self.temporal_lam > 0
+                    or self.responsiveness_lambda > 0
+                ) else None
                 self.last_diagnostics = diag
             return result
 

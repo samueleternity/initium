@@ -1476,6 +1476,55 @@ class WorkspaceBroadcast(nn.Module):
             )
         return self._compiled_recurrence_step
 
+    def precompile_recurrence(self, batch_size: int, *, device) -> None:
+        """Compile the routed continuous-gate transition before training.
+
+        Uses a one-token synthetic input so compilation cost is paid during
+        startup instead of being charged to optimizer step 1. The workspace
+        state is local and discarded; this does not change model parameters,
+        optimizer state, or RNG state.
+        """
+        if not self.compile_recurrence:
+            raise RuntimeError("workspace recurrence compilation is disabled")
+        if batch_size < 1:
+            raise ValueError("precompile batch_size must be positive")
+        device = torch.device(device)
+        if device.type != "cuda":
+            raise RuntimeError("workspace recurrence precompilation requires CUDA")
+        if self.bistable_gate is not None:
+            raise RuntimeError("compiled recurrence does not support bistable gating")
+        dtype = torch.float32
+        selected = torch.zeros(
+            batch_size, 1, self.d_model, device=device, dtype=dtype, requires_grad=True
+        )
+        routes = torch.zeros(batch_size, 1, device=device, dtype=torch.long)
+        weights = torch.ones(batch_size, 1, device=device, dtype=dtype, requires_grad=True)
+        write_keys = self.key(selected).contiguous()
+        write_values = self.value(selected).contiguous()
+        read_queries = self.query(selected).contiguous()
+        state = self.init_state(batch_size, device=device, dtype=dtype).requires_grad_(True)
+        zeros = torch.zeros(batch_size, device=device, dtype=dtype)
+        random_scores = torch.zeros(batch_size, self.num_slots, device=device, dtype=dtype)
+        try:
+            compiled_step = self._get_compiled_recurrence_step()
+            with torch.autocast(device_type="cuda", enabled=False):
+                result = compiled_step(
+                    selected, weights, routes, write_keys, write_values, read_queries,
+                    state, zeros, zeros, random_scores, None,
+                )
+        except Exception as exc:
+            self._compiled_recurrence_failed = True
+            self._compiled_recurrence_step = None
+            warnings.warn(
+                "MoE workspace recurrence precompilation failed; training will use "
+                f"the eager recurrence ({type(exc).__name__}: {exc}).",
+                stacklevel=2,
+            )
+            return
+        del result, selected, routes, weights, write_keys, write_values, read_queries
+        del state, zeros, random_scores
+        torch.cuda.synchronize(device)
+
     def _semantic_read_only_sequence(
         self,
         selected_deltas: torch.Tensor,

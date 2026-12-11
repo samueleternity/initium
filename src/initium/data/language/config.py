@@ -66,6 +66,8 @@ class ArchitectureConfig:
     workspace_ignition: bool = False
     workspace_ignition_rate: float = 0.1
     workspace_ignition_lambda: float = 0.1
+    workspace_recurrent_feedback: bool = False
+    workspace_feedback_broadcast_blocks: tuple[int, ...] = ()
     workspace_competition: bool = False
     workspace_competition_blocks: tuple[int, ...] = ()
     workspace_competition_top_k: int = 0
@@ -161,6 +163,23 @@ class ArchitectureConfig:
                 or ((self.workspace_broadcast_blocks or self.workspace_ignition)
                     and not self.workspace_parallel_dense)):
             raise ValueError("invalid workspace ignition/broadcast settings")
+        if (self.workspace_recurrent_feedback
+                and (not self.workspace_ignition or not self.workspace_broadcast_blocks
+                     or self.workspace_moe_broadcast_blocks)):
+            raise ValueError(
+                "recurrent workspace feedback requires ignition and dense readers, "
+                "and is not compatible with MoE workspace broadcasting"
+            )
+        if (self.workspace_feedback_broadcast_blocks
+                and (not self.workspace_recurrent_feedback
+                     or len(set(self.workspace_feedback_broadcast_blocks))
+                     != len(self.workspace_feedback_broadcast_blocks)
+                     or any(b not in self.workspace_broadcast_blocks
+                            for b in self.workspace_feedback_broadcast_blocks))):
+            raise ValueError(
+                "feedback broadcast blocks must be unique dense readers and require "
+                "recurrent workspace feedback"
+            )
         if not self.workspace_competition and self.workspace_competition_blocks:
             raise ValueError("workspace competition source blocks require competition to be enabled")
         if (self.workspace_competition

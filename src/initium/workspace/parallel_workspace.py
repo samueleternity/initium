@@ -61,6 +61,8 @@ class ParallelWorkspace(nn.Module):
         ignition_rate: float = 0.1,
         ignition_lambda: float = 0.1,
         broadcast_blocks: tuple = (),
+        recurrent_feedback: bool = False,
+        feedback_broadcast_blocks: tuple | None = None,
         competition_blocks: tuple = (),
         competition_topk: int = 0,
     ):
@@ -99,6 +101,29 @@ class ParallelWorkspace(nn.Module):
             nn.init.normal_(self.Ws.weight, mean=0.0, std=0.01)
             nn.init.constant_(self.Ws.bias, math.log(self.ignition_rate / (1.0 - self.ignition_rate)))
         self.broadcast_blocks = tuple(int(b) for b in broadcast_blocks)
+        self.recurrent_feedback = bool(recurrent_feedback)
+        if self.recurrent_feedback and (not self.ignition or not self.broadcast_blocks):
+            raise ValueError(
+                "recurrent workspace feedback requires ignition and dense broadcast readers"
+            )
+        # Reuse the workspace's trained key/value projections so enabling this
+        # forward-path experiment adds no parameters and can branch from an
+        # existing ignition checkpoint. The single feedback gain is fixed and
+        # bounded to avoid an unconstrained positive loop.
+        self.feedback_gain = 0.1
+        self.feedback_broadcast_blocks = tuple(
+            self.broadcast_blocks if feedback_broadcast_blocks is None
+            else (int(b) for b in feedback_broadcast_blocks)
+        )
+        if (self.recurrent_feedback
+                and (not self.feedback_broadcast_blocks
+                     or len(set(self.feedback_broadcast_blocks))
+                     != len(self.feedback_broadcast_blocks)
+                     or any(b not in self.broadcast_blocks
+                            for b in self.feedback_broadcast_blocks))):
+            raise ValueError(
+                "feedback broadcast blocks must be a nonempty subset of dense readers"
+            )
         self.competition_blocks = tuple(int(b) for b in competition_blocks)
         self.competition_topk = int(competition_topk)
         if len(self.competition_blocks) == 1:
@@ -190,6 +215,32 @@ class ParallelWorkspace(nn.Module):
             alpha = (self.bc_Wq[k](h.float()) @ self.read_keys.t() * self.scale).softmax(-1)
             message = self.bc_Wo[k](torch.einsum("bts,btsd->btd", alpha, slots))
             return message if gate is None else message * gate.float().unsqueeze(-1)
+
+    def refine_slots_from_feedback(self, slots, receiver_outputs, gate, valid_mask=None):
+        """Refine ephemeral slot activity once; persistent memory writes stay unchanged."""
+        if not self.recurrent_feedback:
+            raise RuntimeError("recurrent workspace feedback is disabled")
+        if not receiver_outputs:
+            raise ValueError("recurrent workspace feedback requires reader outputs")
+        with torch.autocast(device_type=slots.device.type, enabled=False):
+            feedback = torch.stack(
+                [value.float() for value in receiver_outputs], dim=0
+            ).mean(0)
+            normalized = self.readout_norm(feedback)
+            query = self.Wk(normalized)
+            slot_weights = (
+                query @ self.read_keys.t() * self.scale
+            ).softmax(-1)
+            update = torch.tanh(self.Wv(normalized))
+            update = update.unsqueeze(2) * slot_weights.unsqueeze(-1)
+            access = gate.float()
+            if valid_mask is not None:
+                access = access * valid_mask.to(device=access.device, dtype=access.dtype)
+            gain = slots.new_tensor(self.feedback_gain, dtype=torch.float32)
+            refined = self.readout_norm(
+                slots.float() + gain * access.unsqueeze(-1).unsqueeze(-1) * update
+            )
+        return refined, feedback, gain
 
     def _compete_writers(self, h: torch.Tensor, candidates: torch.Tensor):
         """Select among block-level writer representations, then pool the winners."""
@@ -608,6 +659,7 @@ class ParallelWorkspace(nn.Module):
                 torch.zeros_like(h) if bypass
                 else torch.sigmoid(self.read_gate) * self.Wo(r)
             )
+            delta_before_ignition = delta
             if self.Ws is not None:
                 delta = delta * gate.unsqueeze(-1)
             causal_retrieval = (
@@ -680,8 +732,11 @@ class ParallelWorkspace(nn.Module):
                 if self.Ws is not None:
                     ignition_probability = sal.detach().float().clamp(1e-6, 1.0 - 1e-6)
                     ignition_mean = masked_mean(ignition_probability)
+                    delta_before_rms = masked_rms(delta_before_ignition)
+                    delta_after_rms = masked_rms(delta)
                     ignition_diagnostics = {
                         "ignition_fire_rate": masked_mean(ignition_fired.detach()),
+                        "ignition_token_fire_rate": masked_mean(ignition_fired.detach()),
                         "ignition_probability_mean": ignition_mean,
                         "ignition_probability_std": masked_mean(
                             (ignition_probability - ignition_mean).square()
@@ -692,6 +747,11 @@ class ParallelWorkspace(nn.Module):
                                 + (1.0 - ignition_probability)
                                 * (1.0 - ignition_probability).log()
                             )
+                        ),
+                        "ignition_delta_before_rms": delta_before_rms,
+                        "ignition_delta_after_rms": delta_after_rms,
+                        "ignition_delta_rms_ratio": (
+                            delta_after_rms / delta_before_rms.clamp_min(1e-8)
                         ),
                     }
 

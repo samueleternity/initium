@@ -78,6 +78,10 @@ class LanguageWorldModel(nn.Module):
             workspace_ignition=architecture.workspace_ignition,
             workspace_ignition_rate=architecture.workspace_ignition_rate,
             workspace_ignition_lambda=architecture.workspace_ignition_lambda,
+            workspace_recurrent_feedback=architecture.workspace_recurrent_feedback,
+            workspace_feedback_broadcast_blocks=(
+                architecture.workspace_feedback_broadcast_blocks or None
+            ),
             workspace_competition=architecture.workspace_competition,
             workspace_competition_blocks=architecture.workspace_competition_blocks,
             workspace_competition_top_k=architecture.workspace_competition_top_k,

@@ -108,6 +108,80 @@ def test_workspace_parameters_receive_finite_nonzero_gradients():
         assert parameter.grad.abs().sum() > 0
 
 
+def test_ignition_training_gate_has_straight_through_probability_gradient():
+    workspace = ParallelWorkspace(
+        d_model=4, num_slots=2, key_dim=2, chunk=2, ignition=True,
+    ).train()
+    probability = torch.tensor([[0.2, 0.8]], requires_grad=True)
+
+    gate, fired = workspace._ignition_gate(probability, None)
+    assert set(fired.unique().tolist()) <= {0.0, 1.0}
+    gate.sum().backward()
+
+    torch.testing.assert_close(probability.grad, torch.ones_like(probability))
+
+
+def test_ignition_fixed_rate_controls_respect_valid_tokens_and_match_budget():
+    workspace = ParallelWorkspace(
+        d_model=4, num_slots=2, key_dim=2, chunk=2, ignition=True,
+    ).eval()
+    probability = torch.tensor([[0.1, 0.9, 0.2, 0.8], [0.9, 0.7, 0.5, 0.1]])
+    valid = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 1]], dtype=torch.bool)
+    workspace.ignition_eval_rate = 0.5
+
+    workspace.ignition_eval_mode = "salience_topk"
+    salience_gate, _ = workspace._ignition_gate(probability, valid)
+    assert salience_gate.sum().item() == 3
+    assert not salience_gate[~valid].any()
+    assert salience_gate[0, 1] == 1 and salience_gate[1, 0] == 1
+
+    workspace.ignition_eval_mode = "random_topk"
+    workspace._ignition_eval_random_seed = 1701
+    workspace._ignition_eval_random_counter = 0
+    random_gate, _ = workspace._ignition_gate(probability, valid)
+    workspace._ignition_eval_random_counter = 0
+    repeated_random_gate, _ = workspace._ignition_gate(probability, valid)
+    assert random_gate.sum().item() == 3
+    assert not random_gate[~valid].any()
+    torch.testing.assert_close(random_gate, repeated_random_gate)
+
+
+def test_ignition_gates_direct_read_and_each_configured_broadcast_reader():
+    torch.manual_seed(307)
+    workspace = ParallelWorkspace(
+        d_model=6, num_slots=3, key_dim=4, chunk=3,
+        ignition=True, broadcast_blocks=(2, 3),
+    ).eval()
+    with torch.no_grad():
+        workspace.Wv.weight.normal_(0.0, 0.2)
+        workspace.Wo.weight.normal_(0.0, 0.2)
+        for projection in workspace.bc_Wo:
+            projection.weight.normal_(0.0, 0.2)
+    hidden = torch.randn(2, 5, 6)
+    state = workspace.init_state(2)
+    valid = torch.ones(2, 5, dtype=torch.bool)
+
+    workspace.ignition_eval_mode = "always_closed"
+    closed_delta, _, closed_aux = workspace(hidden, state, valid_mask=valid)
+    torch.testing.assert_close(closed_delta, torch.zeros_like(closed_delta))
+    assert not closed_aux["broadcast_gate"].any()
+    for reader_index in range(len(workspace.broadcast_blocks)):
+        message = workspace.broadcast_read(
+            reader_index, hidden, closed_aux["slots"], gate=closed_aux["broadcast_gate"]
+        )
+        torch.testing.assert_close(message, torch.zeros_like(message))
+
+    workspace.ignition_eval_mode = "always_open"
+    open_delta, _, open_aux = workspace(hidden, state, valid_mask=valid)
+    assert open_delta.abs().sum() > 0
+    assert open_aux["broadcast_gate"].all()
+    for reader_index in range(len(workspace.broadcast_blocks)):
+        message = workspace.broadcast_read(
+            reader_index, hidden, open_aux["slots"], gate=open_aux["broadcast_gate"]
+        )
+        assert message.abs().sum() > 0
+
+
 def test_workspace_integration_is_step_zero_identity_when_mamba_cuda_is_available():
     pytest.importorskip("mamba_ssm")
     if not torch.cuda.is_available():

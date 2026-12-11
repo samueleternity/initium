@@ -781,12 +781,22 @@ class MambaBackboneParallel(nn.Module):
         routed = route_code = None
         competition_sources: dict[int, torch.Tensor] = {}
         moe_workspace_states = dict(moe_workspace_states or {})
+        recurrent_feedback = bool(
+            workspace is not None and getattr(workspace, "recurrent_feedback", False)
+        )
+        feedback_start = min(workspace.feedback_broadcast_blocks) if recurrent_feedback else None
+        feedback_replay_input = None
+        feedback_reader_outputs = []
         self.last_workspace_broadcast_diagnostics = {}
         if self.workspace_broadcast is not None:
             self.workspace_broadcast.set_diagnostics_enabled(
                 not self.training or self.workspace_broadcast_training_diagnostics
             )
         for i, block in enumerate(self.blocks):
+            if recurrent_feedback and i == feedback_start:
+                # Save the pre-reader input; the one feedback round replays the
+                # receiving suffix from this point after refining workspace activity.
+                feedback_replay_input = h
             if (workspace is not None and i in workspace.broadcast_blocks
                     and aux.get("slots") is not None):
                 h = h + workspace.broadcast_read(
@@ -887,6 +897,58 @@ class MambaBackboneParallel(nn.Module):
                 mod = modulation_fn(h, {
                     "readout": mod_context if mod_context is not None else h
                 })
+            if recurrent_feedback and i in workspace.broadcast_blocks:
+                feedback_reader_outputs.append(h)
+        if recurrent_feedback:
+            if feedback_replay_input is None or not feedback_reader_outputs:
+                raise RuntimeError("recurrent workspace feedback did not capture its readers")
+            original_slots = aux["slots"]
+            refined_slots, feedback, feedback_gain = workspace.refine_slots_from_feedback(
+                original_slots,
+                feedback_reader_outputs,
+                aux["broadcast_gate"],
+                valid_mask=input_valid_mask,
+            )
+            aux["slots"] = refined_slots
+            with torch.no_grad():
+                workspace.last_diag.update({
+                    "feedback_gain": feedback_gain.detach(),
+                    "feedback_rms": feedback.detach().float().square().mean().sqrt(),
+                    "feedback_slot_delta_rms": (
+                        refined_slots.detach().float() - original_slots.detach().float()
+                    ).square().mean().sqrt(),
+                })
+
+            # One additional pass through the receiving suffix: readers process
+            # the refined broadcast, but there is deliberately no second feedback.
+            h = feedback_replay_input
+            feedback_mod = mod
+            if interlayer_modulation_refresh and modulation_fn is not None:
+                feedback_mod = modulation_fn(h, {
+                    "readout": mod_context if mod_context is not None else feedback
+                })
+            for i in range(feedback_start, len(self.blocks)):
+                block = self.blocks[i]
+                if i in workspace.feedback_broadcast_blocks:
+                    h = h + workspace.broadcast_read(
+                        workspace.broadcast_blocks.index(i), h, refined_slots,
+                        bypass=bypass, gate=aux.get("broadcast_gate"),
+                    ).to(h.dtype)
+                if feedback_mod is not None and i in mod_blocks:
+                    parallel_block = cast(_ParallelBlock, block)
+                    h, stats = parallel_block.forward_modulated(h, feedback_mod[i])
+                    for key, value in stats.items():
+                        mod_stats[f"feedback_b{i}_{key}"] = value
+                else:
+                    h = self._run_block(block, h)
+                moe_block = None if self.moe_blocks is None else self.moe_blocks[i]
+                if isinstance(moe_block, MoEBlock):
+                    h = moe_block(h, token_mask=token_mask)
+                if (interlayer_modulation_refresh and modulation_fn is not None
+                        and i < len(self.blocks) - 1):
+                    feedback_mod = modulation_fn(h, {
+                        "readout": mod_context if mod_context is not None else feedback
+                    })
         self.last_modulation_stats = mod_stats
         return self.normalize_output(h), ws_state, aux, moe_workspace_states
 

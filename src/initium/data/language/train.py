@@ -98,6 +98,10 @@ def _parse_args():
         "--workspace-ignition-controls", action="store_true",
         help="at completion, compare salience-ranked, random, low-salience, open, and closed ignition gates",
     )
+    parser.add_argument(
+        "--workspace-ignition-eval-rate", type=float,
+        help="fixed valid-token firing budget for salience/random ignition controls at completion",
+    )
     parser.add_argument("--modulation-pathway-diagnostics",
                         action=argparse.BooleanOptionalAction, default=True,
                         help="evaluate each active modulation target bypassed individually and all together")
@@ -191,6 +195,14 @@ def _parse_args():
     parser.add_argument("--workspace-ignition", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--workspace-ignition-rate", type=float)
     parser.add_argument("--workspace-ignition-lambda", type=float)
+    parser.add_argument(
+        "--workspace-recurrent-feedback", action=argparse.BooleanOptionalAction, default=None,
+        help="run one bounded reader-feedback refinement and rebroadcast pass",
+    )
+    parser.add_argument(
+        "--workspace-feedback-broadcast-blocks", nargs="+", type=int,
+        help="readers receiving the second feedback broadcast (default: all configured readers)",
+    )
     parser.add_argument("--workspace-competition", action=argparse.BooleanOptionalAction, default=None,
                         help="enable dense layer-source competition for workspace writes")
     parser.add_argument("--workspace-competition-blocks", nargs="+", type=int,
@@ -360,6 +372,8 @@ def _apply_cli_overrides(config, args):
         "workspace_ignition": "workspace_ignition",
         "workspace_ignition_rate": "workspace_ignition_rate",
         "workspace_ignition_lambda": "workspace_ignition_lambda",
+        "workspace_recurrent_feedback": "workspace_recurrent_feedback",
+        "workspace_feedback_broadcast_blocks": "workspace_feedback_broadcast_blocks",
         "workspace_competition": "workspace_competition",
         "workspace_competition_top_k": "workspace_competition_top_k",
         "modulation": "modulation",
@@ -432,6 +446,10 @@ def _apply_cli_overrides(config, args):
         arch_values["workspace_moe_broadcast_blocks"] = tuple(args.workspace_moe_broadcast_blocks)
     if args.workspace_broadcast_blocks is not None:
         arch_values["workspace_broadcast_blocks"] = tuple(args.workspace_broadcast_blocks)
+    if args.workspace_feedback_broadcast_blocks is not None:
+        arch_values["workspace_feedback_broadcast_blocks"] = tuple(
+            args.workspace_feedback_broadcast_blocks
+        )
     if args.workspace_competition_blocks is not None:
         arch_values["workspace_competition_blocks"] = tuple(args.workspace_competition_blocks)
         if args.workspace_competition is None:
@@ -717,16 +735,17 @@ def _update_best_snapshot(path, model, *, score, best_score, min_improvement,
 
 
 def _evaluate_validation(model, validation_streams, collator, tokenizer, device, *,
-                         evaluation_batches, fixed_text_rows, workspace_rows,
-                         workspace_diagnostics, workspace_kv_rows, ema):
+                         evaluation_batches, fixed_text_rows, workspace_task_rows,
+                         workspace_diagnostics, workspace_kv_rows, ema,
+                         loss_weights=None):
     metrics = _evaluate_objectives(
         model, validation_streams, collator, tokenizer, device, evaluation_batches,
         fixed_text_rows=fixed_text_rows,
     )
-    if workspace_diagnostics and workspace_rows is not None:
+    if workspace_diagnostics and workspace_task_rows is not None:
         metrics.update(_evaluate_workspace_dependency(
-            model, validation_streams["text"], collator, device,
-            len(workspace_rows), fixed_rows=workspace_rows,
+            model, workspace_task_rows, collator, tokenizer, device,
+            loss_weights=loss_weights,
         ))
     if workspace_kv_rows is not None:
         metrics.update(_evaluate_workspace_kv_dependency(
@@ -743,18 +762,16 @@ def _evaluate_validation(model, validation_streams, collator, tokenizer, device,
 
 
 def _evaluate_workspace_dependency(
-    model, stream, collator, device, batches: int, fixed_rows=None
+    model, rows_by_objective, collator, tokenizer, device, *, loss_weights=None
 ):
-    """Measure text-loss change when parallel-workspace readback is removed/shuffled."""
+    """Measure fixed-panel task loss changes when workspace readback is removed/shuffled."""
     backbone = model.backbone
     parallel_workspace = getattr(backbone, "parallel_workspace", None)
     workspace_broadcast = getattr(getattr(backbone, "backbone", None), "workspace_broadcast", None)
     if parallel_workspace is None and workspace_broadcast is None:
         return {}
-    stream_state = stream.state_dict()
     cpu_rng_state = torch.get_rng_state()
     cuda_rng_state = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
-    rows_by_batch = fixed_rows or [stream.next_batch() for _ in range(batches)]
     old_bypass = backbone.workspace_eval_bypass
     old_shuffle = backbone.workspace_eval_shuffle_readback
     was_training = model.training
@@ -762,48 +779,110 @@ def _evaluate_workspace_dependency(
     full_workspace_diagnostics = []
     try:
         model.eval()
-        for label, bypass, shuffle in (
-            ("full", False, False), ("bypass", True, False), ("shuffle", False, True),
-        ):
+        # A workspace-null run must remain null in its "full" condition. For
+        # an active workspace, retain the usual full/bypass/shuffle comparison.
+        conditions = (
+            (("full", True, False), ("bypass", True, False), ("shuffle", True, False))
+            if old_bypass else
+            (("full", False, False), ("bypass", True, False), ("shuffle", False, True))
+        )
+        for label, bypass, shuffle in conditions:
             backbone.workspace_eval_bypass = bypass
             backbone.workspace_eval_shuffle_readback = shuffle
-            total_loss, total_tokens = 0.0, 0
-            with torch.inference_mode():
-                for rows in rows_by_batch:
-                    batch = collator.text(rows)
-                    output = model(batch["input_ids"].to(device))
-                    labels = batch["labels"].to(device)
-                    token_count = int(labels[:, 1:].ne(-100).sum().item())
-                    if token_count:
-                        total_loss += float(causal_lm_loss(output.logits, labels)) * token_count
-                        total_tokens += token_count
-                    if label == "full":
-                        diagnostics = dict(getattr(parallel_workspace, "last_diag", {}))
-                        broadcast_diagnostics = getattr(
-                            getattr(backbone.backbone, "workspace_broadcast", None),
-                            "last_diagnostics", lambda: {},
-                        )()
-                        diagnostics.update({
-                            f"moe_{key}": value
-                            for key, value in broadcast_diagnostics.items()
-                        })
-                        full_workspace_diagnostics.append(_module_diagnostics(diagnostics))
-            values[f"workspace_{label}_text_loss"] = total_loss / max(total_tokens, 1)
+            for objective, rows_by_batch in rows_by_objective.items():
+                total_loss, total_weight = 0.0, 0.0
+                with torch.inference_mode():
+                    for rows in rows_by_batch:
+                        bundle = _forward_loss(
+                            model, collator, tokenizer, device, objective, rows,
+                            split="validation",
+                        )
+                        loss = getattr(bundle, objective)
+                        if loss is None:
+                            continue
+                        if objective == "text":
+                            batch = collator.text(rows)
+                            weight = int(batch["labels"][:, 1:].ne(-100).sum().item())
+                        elif objective == "dialogue":
+                            encoded = _make_dialogues(
+                                rows, tokenizer, collator.max_length, split="validation"
+                            )
+                            batch = collator.dialogue(encoded)
+                            weight = int(batch["labels"][:, 1:].ne(-100).sum().item())
+                        elif objective == "workspace_kv":
+                            batch = collator.workspace_key_value(rows)
+                            weight = int(batch["labels"][:, 1:].ne(-100).sum().item())
+                        elif objective == "transition":
+                            weight = int(collator.transition(rows)["valid"].sum().item())
+                        else:
+                            weight = len(rows)
+                        if weight:
+                            total_loss += float(loss) * weight
+                            total_weight += weight
+                        if label == "full":
+                            diagnostics = dict(getattr(parallel_workspace, "last_diag", {}))
+                            broadcast_diagnostics = getattr(
+                                getattr(backbone.backbone, "workspace_broadcast", None),
+                                "last_diagnostics", lambda: {},
+                            )()
+                            diagnostics.update({
+                                f"moe_{key}": value
+                                for key, value in broadcast_diagnostics.items()
+                            })
+                            full_workspace_diagnostics.append(_module_diagnostics(diagnostics))
+                values[f"workspace_{label}_{objective}_loss"] = (
+                    total_loss / max(total_weight, 1)
+                )
     finally:
         backbone.workspace_eval_bypass = old_bypass
         backbone.workspace_eval_shuffle_readback = old_shuffle
         model.train(was_training)
-        stream.load_state_dict(stream_state)
         torch.set_rng_state(cpu_rng_state)
         if cuda_rng_state is not None:
             torch.cuda.set_rng_state_all(cuda_rng_state)
-    full = values["workspace_full_text_loss"]
-    values["workspace_bypass_loss_delta"] = values["workspace_bypass_text_loss"] - full
-    values["workspace_shuffle_loss_delta"] = values["workspace_shuffle_text_loss"] - full
-    values["workspace_dependency_drop"] = values["workspace_bypass_loss_delta"] / max(abs(full), 1e-8)
-    values["workspace_shuffle_dependency_drop"] = (
-        values["workspace_shuffle_loss_delta"] / max(abs(full), 1e-8)
-    )
+    active_weights = {
+        objective: float(getattr(loss_weights, objective, 1.0))
+        for objective in rows_by_objective
+    }
+    for objective in rows_by_objective:
+        full = values[f"workspace_full_{objective}_loss"]
+        bypass_delta = values[f"workspace_bypass_{objective}_loss"] - full
+        shuffle_delta = values[f"workspace_shuffle_{objective}_loss"] - full
+        values[f"workspace_{objective}_bypass_loss_delta"] = bypass_delta
+        values[f"workspace_{objective}_shuffle_loss_delta"] = shuffle_delta
+        values[f"workspace_{objective}_dependency_drop"] = bypass_delta / max(abs(full), 1e-8)
+        values[f"workspace_{objective}_shuffle_dependency_drop"] = (
+            shuffle_delta / max(abs(full), 1e-8)
+        )
+    # Keep the original text-only metric names for existing log consumers.
+    if "text" in rows_by_objective:
+        values["workspace_bypass_loss_delta"] = values["workspace_text_bypass_loss_delta"]
+        values["workspace_shuffle_loss_delta"] = values["workspace_text_shuffle_loss_delta"]
+        values["workspace_dependency_drop"] = values["workspace_text_dependency_drop"]
+        values["workspace_shuffle_dependency_drop"] = (
+            values["workspace_text_shuffle_dependency_drop"]
+        )
+    total_weight = sum(weight for weight in active_weights.values() if weight > 0)
+    if total_weight > 0:
+        for label in ("full", "bypass", "shuffle"):
+            values[f"workspace_total_{label}_loss"] = sum(
+                active_weights[obj] * values[f"workspace_{label}_{obj}_loss"]
+                for obj in rows_by_objective if active_weights[obj] > 0
+            ) / total_weight
+        values["workspace_total_bypass_loss_delta"] = (
+            values["workspace_total_bypass_loss"] - values["workspace_total_full_loss"]
+        )
+        values["workspace_total_shuffle_loss_delta"] = (
+            values["workspace_total_shuffle_loss"] - values["workspace_total_full_loss"]
+        )
+        values["workspace_total_dependency_drop"] = (
+            values["workspace_total_bypass_loss_delta"]
+            / max(abs(values["workspace_total_full_loss"]), 1e-8)
+        )
+        values["workspace_total_shuffle_dependency_drop"] = (
+            values["workspace_total_shuffle_loss_delta"]
+            / max(abs(values["workspace_total_full_loss"]), 1e-8)
+        )
     diagnostic_names = set().union(*(row.keys() for row in full_workspace_diagnostics))
     for name in diagnostic_names:
         observed = [row[name] for row in full_workspace_diagnostics if name in row]
@@ -1019,6 +1098,7 @@ def _evaluate_workspace_ignition_controls(
     )
     old_mode = workspace.ignition_eval_mode
     old_rate = workspace.ignition_eval_rate
+    old_seed = workspace._ignition_eval_random_seed
     old_counter = workspace._ignition_eval_random_counter
     old_bypass = backbone.workspace_eval_bypass
     old_shuffle = backbone.workspace_eval_shuffle_readback
@@ -1033,18 +1113,21 @@ def _evaluate_workspace_ignition_controls(
             workspace.ignition_eval_mode = mode
             workspace._ignition_eval_random_seed = 1701
             workspace._ignition_eval_random_counter = 0
-            losses, diagnostics = [], []
+            total_loss, total_tokens, diagnostics = 0.0, 0, []
             with torch.inference_mode():
                 for rows in rows_by_batch:
                     batch = collator.text(rows)
                     output = model(batch["input_ids"].to(device))
-                    losses.append(float(causal_lm_loss(
-                        output.logits, batch["labels"].to(device)
-                    )))
+                    labels = batch["labels"].to(device)
+                    token_count = int(labels[:, 1:].ne(-100).sum().item())
+                    if token_count:
+                        total_loss += float(causal_lm_loss(output.logits, labels)) * token_count
+                        total_tokens += token_count
                     diagnostics.append(_module_diagnostics(workspace.last_diag))
             diagnostic_names = set().union(*(row.keys() for row in diagnostics))
             results[mode] = {
-                "text_loss": sum(losses) / max(len(losses), 1),
+                "text_loss": total_loss / max(total_tokens, 1),
+                "text_loss_tokens": total_tokens,
                 "examples": sum(len(rows) for rows in rows_by_batch),
                 "diagnostics": {
                     name: sum(row[name] for row in diagnostics if name in row)
@@ -1055,6 +1138,7 @@ def _evaluate_workspace_ignition_controls(
     finally:
         workspace.ignition_eval_mode = old_mode
         workspace.ignition_eval_rate = old_rate
+        workspace._ignition_eval_random_seed = old_seed
         workspace._ignition_eval_random_counter = old_counter
         backbone.workspace_eval_bypass = old_bypass
         backbone.workspace_eval_shuffle_readback = old_shuffle
@@ -1186,6 +1270,10 @@ def main():
         raise SystemExit("batch size, accumulation, and evaluation intervals must be positive")
     if args.profile_steps < 0 or args.profile_warmup_steps < 0:
         raise SystemExit("profiler steps and warmup steps must be nonnegative")
+    if (args.workspace_ignition_eval_rate is not None
+            and (not math.isfinite(args.workspace_ignition_eval_rate)
+                 or not 0.0 <= args.workspace_ignition_eval_rate <= 1.0)):
+        raise SystemExit("--workspace-ignition-eval-rate must be between 0 and 1")
     if args.context_diagnostic_batches is None:
         args.context_diagnostic_batches = args.evaluation_batches
     if args.context_diagnostic_batches < 1:
@@ -1515,11 +1603,24 @@ def main():
             fixed_text_stream.next_batch() for _ in range(args.fixed_evaluation_batches)
         ]
     workspace_diagnostic_rows = None
+    workspace_dependency_rows = None
     if "text" in validation_streams and (
         args.workspace_dependency_diagnostics or args.modulation_pathway_diagnostics
         or args.context_use_diagnostics
     ):
         workspace_diagnostic_rows = fixed_text_rows
+    if args.workspace_dependency_diagnostics and workspace_diagnostic_rows is not None:
+        workspace_dependency_rows = {"text": fixed_text_rows}
+        for objective in available:
+            if objective == "text":
+                continue
+            fixed_stream = _batches(
+                validation_paths[objective], args.batch_size,
+                validation_seeds[objective], split="validation",
+            )
+            workspace_dependency_rows[objective] = [
+                fixed_stream.next_batch() for _ in range(args.fixed_evaluation_batches)
+            ]
     workspace_kv_diagnostic_rows = None
     if (args.workspace_kv_dependency_diagnostics
             and "workspace_kv" in validation_streams):
@@ -1737,10 +1838,11 @@ def main():
                 model, validation_streams, collator, tokenizer, device,
                 evaluation_batches=args.evaluation_batches,
                 fixed_text_rows=fixed_text_rows,
-                workspace_rows=workspace_diagnostic_rows,
+                workspace_task_rows=workspace_dependency_rows,
                 workspace_diagnostics=(args.workspace_dependency_diagnostics and diagnostics_now),
                 workspace_kv_rows=workspace_kv_diagnostic_rows,
                 ema=ema,
+                loss_weights=config.loss_weights,
             )
             validation_metrics["text_tokens_seen"] = text_tokens_seen
             validation_metrics["text_token_history_complete"] = text_token_history_complete
@@ -1854,10 +1956,11 @@ def main():
             model, validation_streams, collator, tokenizer, device,
             evaluation_batches=args.evaluation_batches,
             fixed_text_rows=fixed_text_rows,
-            workspace_rows=workspace_diagnostic_rows,
+            workspace_task_rows=workspace_dependency_rows,
             workspace_diagnostics=args.workspace_dependency_diagnostics,
             workspace_kv_rows=workspace_kv_diagnostic_rows,
             ema=ema,
+            loss_weights=config.loss_weights,
         )
         best_raw_validation, raw_best_updated = _update_best_snapshot(
             best_checkpoint_path, model, score=validation_metrics["text_loss"],
@@ -1916,12 +2019,13 @@ def main():
             stream_state = text_stream.state_dict()
             try:
                 control_rows = [
-                    text_stream.next_batch() for _ in range(args.evaluation_batches)
+                    text_stream.next_batch() for _ in range(args.fixed_evaluation_batches)
                 ]
             finally:
                 text_stream.load_state_dict(stream_state)
         control_report = _evaluate_workspace_ignition_controls(
-            model, control_rows[:args.evaluation_batches], collator, device
+            model, control_rows, collator, device,
+            evaluation_rate=args.workspace_ignition_eval_rate,
         )
         control_report["step"] = trainer.step_index
         control_path = args.output_dir / "workspace_ignition_controls.json"

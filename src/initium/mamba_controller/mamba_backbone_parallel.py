@@ -799,9 +799,13 @@ class MambaBackboneParallel(nn.Module):
                 feedback_replay_input = h
             if (workspace is not None and i in workspace.broadcast_blocks
                     and aux.get("slots") is not None):
+                first_pass_gate = (
+                    None if workspace.ignition_feedback_only
+                    else aux.get("broadcast_gate")
+                )
                 h = h + workspace.broadcast_read(
                     workspace.broadcast_blocks.index(i), h, aux["slots"], bypass=bypass,
-                    gate=aux.get("broadcast_gate"),
+                    gate=first_pass_gate,
                 ).to(h.dtype)
             if mod is not None and i in mod_blocks:
                 parallel_block = cast(_ParallelBlock, block)

@@ -200,6 +200,12 @@ def _parse_args():
         help="run one bounded reader-feedback refinement and rebroadcast pass",
     )
     parser.add_argument(
+        "--workspace-ignition-feedback-only", action=argparse.BooleanOptionalAction,
+        default=None,
+        help=("leave the initial workspace read and broadcasts open; apply the ignition "
+              "gate only to the single feedback refinement and rebroadcast"),
+    )
+    parser.add_argument(
         "--workspace-feedback-broadcast-blocks", nargs="+", type=int,
         help="readers receiving the second feedback broadcast (default: all configured readers)",
     )
@@ -373,6 +379,7 @@ def _apply_cli_overrides(config, args):
         "workspace_ignition_rate": "workspace_ignition_rate",
         "workspace_ignition_lambda": "workspace_ignition_lambda",
         "workspace_recurrent_feedback": "workspace_recurrent_feedback",
+        "workspace_ignition_feedback_only": "workspace_ignition_feedback_only",
         "workspace_feedback_broadcast_blocks": "workspace_feedback_broadcast_blocks",
         "workspace_competition": "workspace_competition",
         "workspace_competition_top_k": "workspace_competition_top_k",
@@ -405,6 +412,8 @@ def _apply_cli_overrides(config, args):
     }
     arch_values = {field: getattr(args, arg) for arg, field in arch_fields.items()
                    if getattr(args, arg) is not None}
+    if args.workspace_ignition_feedback_only:
+        arch_values["workspace_recurrent_feedback"] = True
     if args.workspace_kv_data_dir is not None and args.workspace_read_before_write is None:
         arch_values["workspace_read_before_write"] = True
     if args.neuromod_combine is not None and args.no_neuromod_combine:

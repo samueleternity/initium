@@ -342,6 +342,7 @@ class SplitGraphDNC(nn.Module):
         workspace_ignition_lambda: float = 0.1,
         workspace_recurrent_feedback: bool = False,
         workspace_feedback_broadcast_blocks: tuple = (),
+        workspace_ignition_feedback_only: bool = False,
         workspace_competition: bool = False,
         workspace_competition_blocks: tuple = (),
         workspace_competition_top_k: int = 0,
@@ -1020,6 +1021,7 @@ class SplitGraphDNC(nn.Module):
                     tuple(workspace_feedback_broadcast_blocks)
                     if workspace_feedback_broadcast_blocks else None
                 ),
+                ignition_feedback_only=workspace_ignition_feedback_only,
                 competition_blocks=(
                     tuple(workspace_competition_blocks) if workspace_competition else ()
                 ),

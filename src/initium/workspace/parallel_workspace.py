@@ -63,6 +63,7 @@ class ParallelWorkspace(nn.Module):
         broadcast_blocks: tuple = (),
         recurrent_feedback: bool = False,
         feedback_broadcast_blocks: tuple | None = None,
+        ignition_feedback_only: bool = False,
         competition_blocks: tuple = (),
         competition_topk: int = 0,
     ):
@@ -102,10 +103,13 @@ class ParallelWorkspace(nn.Module):
             nn.init.constant_(self.Ws.bias, math.log(self.ignition_rate / (1.0 - self.ignition_rate)))
         self.broadcast_blocks = tuple(int(b) for b in broadcast_blocks)
         self.recurrent_feedback = bool(recurrent_feedback)
+        self.ignition_feedback_only = bool(ignition_feedback_only)
         if self.recurrent_feedback and (not self.ignition or not self.broadcast_blocks):
             raise ValueError(
                 "recurrent workspace feedback requires ignition and dense broadcast readers"
             )
+        if self.ignition_feedback_only and not self.recurrent_feedback:
+            raise ValueError("feedback-only ignition requires recurrent workspace feedback")
         # Reuse the workspace's trained key/value projections so enabling this
         # forward-path experiment adds no parameters and can branch from an
         # existing ignition checkpoint. The single feedback gain is fixed and
@@ -660,7 +664,7 @@ class ParallelWorkspace(nn.Module):
                 else torch.sigmoid(self.read_gate) * self.Wo(r)
             )
             delta_before_ignition = delta
-            if self.Ws is not None:
+            if self.Ws is not None and not self.ignition_feedback_only:
                 delta = delta * gate.unsqueeze(-1)
             causal_retrieval = (
                 self.read_before_write or self.retrieval_mode in {"content", "key_value"}
@@ -737,6 +741,9 @@ class ParallelWorkspace(nn.Module):
                     ignition_diagnostics = {
                         "ignition_fire_rate": masked_mean(ignition_fired.detach()),
                         "ignition_token_fire_rate": masked_mean(ignition_fired.detach()),
+                        "ignition_feedback_only": torch.tensor(
+                            float(self.ignition_feedback_only), device=h.device
+                        ),
                         "ignition_probability_mean": ignition_mean,
                         "ignition_probability_std": masked_mean(
                             (ignition_probability - ignition_mean).square()

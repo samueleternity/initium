@@ -82,6 +82,7 @@ class LanguageWorldModel(nn.Module):
             workspace_feedback_broadcast_blocks=(
                 architecture.workspace_feedback_broadcast_blocks or None
             ),
+            workspace_ignition_feedback_only=architecture.workspace_ignition_feedback_only,
             workspace_competition=architecture.workspace_competition,
             workspace_competition_blocks=architecture.workspace_competition_blocks,
             workspace_competition_top_k=architecture.workspace_competition_top_k,

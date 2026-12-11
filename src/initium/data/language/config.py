@@ -67,6 +67,7 @@ class ArchitectureConfig:
     workspace_ignition_rate: float = 0.1
     workspace_ignition_lambda: float = 0.1
     workspace_recurrent_feedback: bool = False
+    workspace_ignition_feedback_only: bool = False
     workspace_feedback_broadcast_blocks: tuple[int, ...] = ()
     workspace_competition: bool = False
     workspace_competition_blocks: tuple[int, ...] = ()
@@ -169,6 +170,11 @@ class ArchitectureConfig:
             raise ValueError(
                 "recurrent workspace feedback requires ignition and dense readers, "
                 "and is not compatible with MoE workspace broadcasting"
+            )
+        if (self.workspace_ignition_feedback_only
+                and not self.workspace_recurrent_feedback):
+            raise ValueError(
+                "feedback-only ignition requires recurrent workspace feedback"
             )
         if (self.workspace_feedback_broadcast_blocks
                 and (not self.workspace_recurrent_feedback

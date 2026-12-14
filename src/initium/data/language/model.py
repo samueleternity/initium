@@ -83,9 +83,15 @@ class LanguageWorldModel(nn.Module):
                 architecture.workspace_feedback_broadcast_blocks or None
             ),
             workspace_ignition_feedback_only=architecture.workspace_ignition_feedback_only,
+            workspace_reader_conditioned_ignition=(
+                architecture.workspace_reader_conditioned_ignition
+            ),
             workspace_competition=architecture.workspace_competition,
             workspace_competition_blocks=architecture.workspace_competition_blocks,
             workspace_competition_top_k=architecture.workspace_competition_top_k,
+            workspace_intermediate_write_stages=(
+                architecture.workspace_intermediate_write_stages
+            ),
             workspace_broadcast_blocks=architecture.workspace_broadcast_blocks,
             modulation_enabled=architecture.modulation,
             modulation_targets=architecture.modulation_targets,

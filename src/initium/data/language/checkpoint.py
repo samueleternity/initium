@@ -42,6 +42,7 @@ def canonical_config_hash(config: dict) -> str:
         architecture.setdefault("workspace_competition", False)
         architecture.setdefault("workspace_competition_blocks", [])
         architecture.setdefault("workspace_competition_top_k", 0)
+        architecture.setdefault("workspace_intermediate_write_stages", [])
         # Old runs refreshed consolidation anchors at checkpoint boundaries.
         # Preserve that learned schedule when loading their checkpoints.
         architecture.setdefault(

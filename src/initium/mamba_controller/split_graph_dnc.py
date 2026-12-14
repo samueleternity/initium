@@ -343,9 +343,11 @@ class SplitGraphDNC(nn.Module):
         workspace_recurrent_feedback: bool = False,
         workspace_feedback_broadcast_blocks: tuple = (),
         workspace_ignition_feedback_only: bool = False,
+        workspace_reader_conditioned_ignition: bool = False,
         workspace_competition: bool = False,
         workspace_competition_blocks: tuple = (),
         workspace_competition_top_k: int = 0,
+        workspace_intermediate_write_stages: tuple = (),
         workspace_broadcast_blocks: tuple = (),
         modulation_route_code: bool = False,
         modulation_enabled: bool = False,
@@ -1022,10 +1024,14 @@ class SplitGraphDNC(nn.Module):
                     if workspace_feedback_broadcast_blocks else None
                 ),
                 ignition_feedback_only=workspace_ignition_feedback_only,
+                reader_conditioned_ignition=workspace_reader_conditioned_ignition,
                 competition_blocks=(
                     tuple(workspace_competition_blocks) if workspace_competition else ()
                 ),
                 competition_topk=workspace_competition_top_k,
+                intermediate_write_stages=(
+                    tuple(tuple(stage) for stage in workspace_intermediate_write_stages)
+                ),
             )
             torch.random.set_rng_state(_pw_rng)
             if modulation_enabled:

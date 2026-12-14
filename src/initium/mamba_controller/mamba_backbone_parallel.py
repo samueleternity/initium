@@ -780,6 +780,17 @@ class MambaBackboneParallel(nn.Module):
         mod_stats: dict = {}
         routed = route_code = None
         competition_sources: dict[int, torch.Tensor] = {}
+        intermediate_write_stages = (
+            () if workspace is None
+            else getattr(workspace, "intermediate_write_stages", ())
+        )
+        intermediate_sources: list[dict[int, torch.Tensor]] = [
+            {} for _ in intermediate_write_stages
+        ]
+        stage_end_to_index = {
+            max(stage): index for index, stage in enumerate(intermediate_write_stages)
+        }
+        incoming_workspace_state = ws_state
         moe_workspace_states = dict(moe_workspace_states or {})
         recurrent_feedback = bool(
             workspace is not None and getattr(workspace, "recurrent_feedback", False)
@@ -787,6 +798,11 @@ class MambaBackboneParallel(nn.Module):
         feedback_start = min(workspace.feedback_broadcast_blocks) if recurrent_feedback else None
         feedback_replay_input = None
         feedback_reader_outputs = []
+        feedback_reader_inputs = {}
+        feedback_reader_messages = {}
+        feedback_reader_outputs_by_block = {}
+        reader_ignition_probabilities = {}
+        reader_ignition_gates = {}
         self.last_workspace_broadcast_diagnostics = {}
         if self.workspace_broadcast is not None:
             self.workspace_broadcast.set_diagnostics_enabled(
@@ -799,14 +815,19 @@ class MambaBackboneParallel(nn.Module):
                 feedback_replay_input = h
             if (workspace is not None and i in workspace.broadcast_blocks
                     and aux.get("slots") is not None):
+                if recurrent_feedback and i in workspace.feedback_broadcast_blocks:
+                    feedback_reader_inputs[i] = h
                 first_pass_gate = (
                     None if workspace.ignition_feedback_only
                     else aux.get("broadcast_gate")
                 )
-                h = h + workspace.broadcast_read(
+                workspace_message = workspace.broadcast_read(
                     workspace.broadcast_blocks.index(i), h, aux["slots"], bypass=bypass,
                     gate=first_pass_gate,
-                ).to(h.dtype)
+                )
+                if recurrent_feedback and i in workspace.feedback_broadcast_blocks:
+                    feedback_reader_messages[i] = workspace_message
+                h = h + workspace_message.to(h.dtype)
             if mod is not None and i in mod_blocks:
                 parallel_block = cast(_ParallelBlock, block)
                 h, st = parallel_block.forward_modulated(h, mod[i])
@@ -863,6 +884,13 @@ class MambaBackboneParallel(nn.Module):
                 # Capture this block's contextual representation before the
                 # workspace injects its readback at ws_block.
                 competition_sources[i] = h
+            if workspace is not None:
+                for stage_index, stage_blocks in enumerate(intermediate_write_stages):
+                    if i in stage_blocks:
+                        # A stage block may already have read the preceding
+                        # workspace version. Capturing after its block makes
+                        # read/write overlap causal and explicit.
+                        intermediate_sources[stage_index][i] = h
             if workspace is not None and i == ws_block:
                 source_blocks = getattr(workspace, "competition_blocks", ())
                 for source_block in source_blocks:
@@ -892,6 +920,36 @@ class MambaBackboneParallel(nn.Module):
                 mod_context = aux.get("readout", mod_context)
                 if modulation_fn is not None and not interlayer_modulation_refresh:
                     mod = modulation_fn(h, aux)
+            if workspace is not None and i in stage_end_to_index:
+                stage_index = stage_end_to_index[i]
+                stage_blocks = intermediate_write_stages[stage_index]
+                if any(block not in intermediate_sources[stage_index] for block in stage_blocks):
+                    raise RuntimeError(
+                        f"intermediate workspace writer stage {stage_index + 1} "
+                        "was not fully captured"
+                    )
+                stage_candidates = torch.stack(
+                    [intermediate_sources[stage_index][block] for block in stage_blocks],
+                    dim=2,
+                )
+                ws_state, stage_slots, write_factors, stage_diagnostics = (
+                    workspace.update_from_competition_sources(
+                        h,
+                        incoming_workspace_state,
+                        valid_mask=input_valid_mask,
+                        competition_sources=stage_candidates,
+                        expected_sources=len(stage_blocks),
+                        write_factors=aux.get("write_factors", ()),
+                        shuffle_readback=shuffle_readback,
+                    )
+                )
+                aux["slots"] = stage_slots
+                if stage_index + 1 < len(intermediate_write_stages):
+                    aux["write_factors"] = write_factors
+                else:
+                    aux.pop("write_factors", None)
+                for name, value in stage_diagnostics.items():
+                    workspace.last_diag[f"writer_stage_{stage_index + 1}_{name}"] = value
             if (interlayer_modulation_refresh and modulation_fn is not None
                     and i < len(self.blocks) - 1):
                 # Refresh controls from the current hidden state and the most
@@ -903,14 +961,99 @@ class MambaBackboneParallel(nn.Module):
                 })
             if recurrent_feedback and i in workspace.broadcast_blocks:
                 feedback_reader_outputs.append(h)
+                if i in workspace.feedback_broadcast_blocks:
+                    feedback_reader_outputs_by_block[i] = h
         if recurrent_feedback:
             if feedback_replay_input is None or not feedback_reader_outputs:
                 raise RuntimeError("recurrent workspace feedback did not capture its readers")
+            if workspace.reader_conditioned_ignition:
+                ordered_feedback_blocks = workspace.feedback_broadcast_blocks
+                if any(block not in feedback_reader_inputs
+                       or block not in feedback_reader_messages
+                       or block not in feedback_reader_outputs_by_block
+                       for block in ordered_feedback_blocks):
+                    raise RuntimeError(
+                        "reader-conditioned ignition did not capture every selected reader"
+                    )
+                for block in ordered_feedback_blocks:
+                    probability, gate, _fired = workspace.reader_conditioned_ignition_gate(
+                        block,
+                        feedback_reader_inputs[block],
+                        feedback_reader_messages[block],
+                        feedback_reader_outputs_by_block[block],
+                        valid_mask=input_valid_mask,
+                    )
+                    reader_ignition_probabilities[block] = probability
+                    reader_ignition_gates[block] = gate
+                workspace.add_reader_ignition_rate_loss(
+                    [reader_ignition_probabilities[b] for b in ordered_feedback_blocks],
+                    valid_mask=input_valid_mask,
+                )
+                with torch.no_grad():
+                    mask = (
+                        torch.ones_like(next(iter(reader_ignition_probabilities.values())))
+                        if input_valid_mask is None else input_valid_mask.float()
+                    )
+                    denominator = mask.sum().clamp_min(1.0)
+                    probability_stack = torch.stack([
+                        reader_ignition_probabilities[b].detach().float()
+                        for b in ordered_feedback_blocks
+                    ])
+                    gate_stack = torch.stack([
+                        reader_ignition_gates[b].detach().float()
+                        for b in ordered_feedback_blocks
+                    ])
+                    probability_mean = (
+                        probability_stack * mask.unsqueeze(0)
+                    ).sum() / (denominator * len(ordered_feedback_blocks))
+                    workspace.last_diag.update({
+                        "ignition_probability_mean": probability_mean,
+                        "ignition_probability_std": torch.sqrt((
+                            (probability_stack - probability_mean).square()
+                            * mask.unsqueeze(0)
+                        ).sum() / (denominator * len(ordered_feedback_blocks))),
+                        "ignition_probability_entropy": (
+                            -(
+                                probability_stack.clamp(1e-6, 1.0 - 1e-6)
+                                * probability_stack.clamp(1e-6, 1.0 - 1e-6).log()
+                                + (1.0 - probability_stack.clamp(1e-6, 1.0 - 1e-6))
+                                * (1.0 - probability_stack.clamp(1e-6, 1.0 - 1e-6)).log()
+                            ) * mask.unsqueeze(0)
+                        ).sum() / (denominator * len(ordered_feedback_blocks)),
+                        "ignition_fire_rate": (
+                            gate_stack * mask.unsqueeze(0)
+                        ).sum() / (denominator * len(ordered_feedback_blocks)),
+                        "ignition_token_fire_rate": (
+                            gate_stack * mask.unsqueeze(0)
+                        ).sum() / (denominator * len(ordered_feedback_blocks)),
+                    })
+                    for block in ordered_feedback_blocks:
+                        block_probability = reader_ignition_probabilities[block].detach().float()
+                        block_gate = reader_ignition_gates[block].detach().float()
+                        workspace.last_diag[f"ignition_reader_block_{block}_probability_mean"] = (
+                            (block_probability * mask).sum() / denominator
+                        )
+                        workspace.last_diag[f"ignition_reader_block_{block}_fire_rate"] = (
+                            (block_gate * mask).sum() / denominator
+                        )
             original_slots = aux["slots"]
+            if workspace.reader_conditioned_ignition:
+                feedback_outputs = [
+                    feedback_reader_outputs_by_block[b]
+                    for b in workspace.feedback_broadcast_blocks
+                ]
+                feedback_gates = [
+                    reader_ignition_gates[b] for b in workspace.feedback_broadcast_blocks
+                ]
+                refine_gate = feedback_gates
+            else:
+                feedback_outputs = feedback_reader_outputs
+                feedback_gates = None
+                refine_gate = aux["broadcast_gate"]
             refined_slots, feedback, feedback_gain = workspace.refine_slots_from_feedback(
                 original_slots,
-                feedback_reader_outputs,
-                aux["broadcast_gate"],
+                feedback_outputs,
+                refine_gate,
                 valid_mask=input_valid_mask,
             )
             aux["slots"] = refined_slots
@@ -934,9 +1077,14 @@ class MambaBackboneParallel(nn.Module):
             for i in range(feedback_start, len(self.blocks)):
                 block = self.blocks[i]
                 if i in workspace.feedback_broadcast_blocks:
+                    second_pass_gate = (
+                        reader_ignition_gates[i]
+                        if workspace.reader_conditioned_ignition
+                        else aux.get("broadcast_gate")
+                    )
                     h = h + workspace.broadcast_read(
                         workspace.broadcast_blocks.index(i), h, refined_slots,
-                        bypass=bypass, gate=aux.get("broadcast_gate"),
+                        bypass=bypass, gate=second_pass_gate,
                     ).to(h.dtype)
                 if feedback_mod is not None and i in mod_blocks:
                     parallel_block = cast(_ParallelBlock, block)

@@ -68,10 +68,12 @@ class ArchitectureConfig:
     workspace_ignition_lambda: float = 0.1
     workspace_recurrent_feedback: bool = False
     workspace_ignition_feedback_only: bool = False
+    workspace_reader_conditioned_ignition: bool = False
     workspace_feedback_broadcast_blocks: tuple[int, ...] = ()
     workspace_competition: bool = False
     workspace_competition_blocks: tuple[int, ...] = ()
     workspace_competition_top_k: int = 0
+    workspace_intermediate_write_stages: tuple[tuple[int, ...], ...] = ()
     workspace_broadcast_blocks: tuple[int, ...] = ()
     modulation: bool = True
     modulation_targets: tuple[str, ...] = ("dt",)
@@ -176,6 +178,14 @@ class ArchitectureConfig:
             raise ValueError(
                 "feedback-only ignition requires recurrent workspace feedback"
             )
+        if (self.workspace_reader_conditioned_ignition
+                and (not self.workspace_ignition_feedback_only
+                     or not self.workspace_recurrent_feedback
+                     or not self.workspace_ignition)):
+            raise ValueError(
+                "reader-conditioned ignition requires ignition with recurrent "
+                "feedback-only gating"
+            )
         if (self.workspace_feedback_broadcast_blocks
                 and (not self.workspace_recurrent_feedback
                      or len(set(self.workspace_feedback_broadcast_blocks))
@@ -197,6 +207,36 @@ class ArchitectureConfig:
                      or not 0 <= self.workspace_competition_top_k
                      <= len(self.workspace_competition_blocks))):
             raise ValueError("invalid dense writer competition settings")
+        previous_stage_end = self.workspace_block_index
+        seen_stage_blocks = set(self.workspace_competition_blocks)
+        for stage in self.workspace_intermediate_write_stages:
+            if (not self.workspace_competition or not self.workspace_parallel_dense
+                    or len(stage) < 2 or len(set(stage)) != len(stage)
+                    or any(b <= previous_stage_end or b >= self.split_graph_num_blocks
+                           for b in stage)
+                    or any(b in seen_stage_blocks for b in stage)
+                    or (self.workspace_competition_top_k
+                        and self.workspace_competition_top_k > len(stage))):
+                raise ValueError("invalid intermediate workspace writer stage")
+            stage_end = max(stage)
+            if not any(
+                previous_stage_end < b <= stage_end
+                for b in self.workspace_broadcast_blocks
+            ):
+                raise ValueError(
+                    "each intermediate writer stage must follow a reader of the prior workspace"
+                )
+            if not any(b > stage_end for b in self.workspace_broadcast_blocks):
+                raise ValueError(
+                    "each intermediate writer stage needs a later workspace reader"
+                )
+            previous_stage_end = stage_end
+            seen_stage_blocks.update(stage)
+        if (self.workspace_intermediate_write_stages
+                and (self.workspace_ignition or self.workspace_recurrent_feedback)):
+            raise ValueError(
+                "intermediate writer stages are currently evaluated without ignition feedback"
+            )
         if self.memory_type != "none":
             raise ValueError("the selected parallel dense workspace requires memory_type='none'")
         if not self.workspace_token_id_input:
@@ -393,6 +433,10 @@ class LanguageRunConfig:
                     "workspace_broadcast_blocks", "workspace_competition_blocks"):
             if key in architecture_raw:
                 architecture_raw[key] = tuple(architecture_raw[key])
+        if "workspace_intermediate_write_stages" in architecture_raw:
+            architecture_raw["workspace_intermediate_write_stages"] = tuple(
+                tuple(stage) for stage in architecture_raw["workspace_intermediate_write_stages"]
+            )
         architecture = ArchitectureConfig(**architecture_raw)
         return cls(**raw, loss_weights=weights, architecture=architecture)
 

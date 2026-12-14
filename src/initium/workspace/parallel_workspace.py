@@ -64,8 +64,10 @@ class ParallelWorkspace(nn.Module):
         recurrent_feedback: bool = False,
         feedback_broadcast_blocks: tuple | None = None,
         ignition_feedback_only: bool = False,
+        reader_conditioned_ignition: bool = False,
         competition_blocks: tuple = (),
         competition_topk: int = 0,
+        intermediate_write_stages: tuple = (),
     ):
         super().__init__()
         if min(d_model, num_slots, key_dim, chunk) < 1:
@@ -128,12 +130,50 @@ class ParallelWorkspace(nn.Module):
             raise ValueError(
                 "feedback broadcast blocks must be a nonempty subset of dense readers"
             )
+        self.reader_conditioned_ignition = bool(reader_conditioned_ignition)
+        if self.reader_conditioned_ignition and not (
+            self.ignition and self.recurrent_feedback and self.ignition_feedback_only
+        ):
+            raise ValueError(
+                "reader-conditioned ignition requires ignition, recurrent feedback, "
+                "and feedback-only gating"
+            )
+        self.reader_ignition_heads = nn.ModuleDict()
+        if self.reader_conditioned_ignition:
+            initial_bias = math.log(self.ignition_rate / (1.0 - self.ignition_rate))
+            for block in self.feedback_broadcast_blocks:
+                head = nn.Linear(3 * d_model, 1)
+                nn.init.zeros_(head.weight)
+                nn.init.constant_(head.bias, initial_bias)
+                self.reader_ignition_heads[str(block)] = head
         self.competition_blocks = tuple(int(b) for b in competition_blocks)
         self.competition_topk = int(competition_topk)
+        self.intermediate_write_stages = tuple(
+            tuple(int(b) for b in stage) for stage in intermediate_write_stages
+        )
         if len(self.competition_blocks) == 1:
             raise ValueError("writer competition requires at least two source blocks")
         if self.competition_blocks and not 0 <= self.competition_topk <= len(self.competition_blocks):
             raise ValueError("competition_topk must be zero (soft) or within the source count")
+        previous_stage_end = max(self.competition_blocks, default=-1)
+        seen_stage_blocks = set(self.competition_blocks)
+        for stage in self.intermediate_write_stages:
+            if (len(stage) < 2 or len(set(stage)) != len(stage)
+                    or min(stage) <= previous_stage_end
+                    or any(block in seen_stage_blocks for block in stage)
+                    or (self.competition_topk and self.competition_topk > len(stage))):
+                raise ValueError("intermediate competition stages must be ordered source groups")
+            if not any(block > max(stage) for block in self.broadcast_blocks):
+                raise ValueError("intermediate competition stage has no later reader")
+            if not any(
+                previous_stage_end < block <= max(stage)
+                for block in self.broadcast_blocks
+            ):
+                raise ValueError("intermediate competition stage has no prior reader")
+            previous_stage_end = max(stage)
+            seen_stage_blocks.update(stage)
+        if self.intermediate_write_stages and not self.competition_blocks:
+            raise ValueError("intermediate writer stages require initial writer competition")
         self.competition_query = (
             nn.Linear(d_model, key_dim, bias=False) if self.competition_blocks else None
         )
@@ -227,9 +267,17 @@ class ParallelWorkspace(nn.Module):
         if not receiver_outputs:
             raise ValueError("recurrent workspace feedback requires reader outputs")
         with torch.autocast(device_type=slots.device.type, enabled=False):
-            feedback = torch.stack(
+            receiver_stack = torch.stack(
                 [value.float() for value in receiver_outputs], dim=0
-            ).mean(0)
+            )
+            if isinstance(gate, (tuple, list)):
+                reader_gates = torch.stack([value.float() for value in gate], dim=0)
+                weighted_feedback = (receiver_stack * reader_gates.unsqueeze(-1)).sum(0)
+                access = reader_gates.mean(0)
+                feedback = weighted_feedback / reader_gates.sum(0).clamp_min(1.0).unsqueeze(-1)
+            else:
+                feedback = receiver_stack.mean(0)
+                access = gate.float()
             normalized = self.readout_norm(feedback)
             query = self.Wk(normalized)
             slot_weights = (
@@ -237,7 +285,6 @@ class ParallelWorkspace(nn.Module):
             ).softmax(-1)
             update = torch.tanh(self.Wv(normalized))
             update = update.unsqueeze(2) * slot_weights.unsqueeze(-1)
-            access = gate.float()
             if valid_mask is not None:
                 access = access * valid_mask.to(device=access.device, dtype=access.dtype)
             gain = slots.new_tensor(self.feedback_gain, dtype=torch.float32)
@@ -246,14 +293,51 @@ class ParallelWorkspace(nn.Module):
             )
         return refined, feedback, gain
 
-    def _compete_writers(self, h: torch.Tensor, candidates: torch.Tensor):
+    def reader_conditioned_ignition_gate(
+        self, block, reader_input, workspace_message, reader_output, valid_mask=None,
+    ):
+        """Predict this reader's second-pass gate from its input, read, and response."""
+        if not self.reader_conditioned_ignition:
+            raise RuntimeError("reader-conditioned ignition is disabled")
+        head = self.reader_ignition_heads[str(block)]
+        with torch.autocast(device_type=reader_output.device.type, enabled=False):
+            local = self.readout_norm(reader_input.float())
+            message = self.readout_norm(workspace_message.float())
+            response = self.readout_norm((reader_output - reader_input).float())
+            features = torch.cat((local, message, response), dim=-1)
+            probability = torch.sigmoid(head(features).squeeze(-1))
+        gate, fired = self._ignition_gate(probability, valid_mask)
+        return probability, gate, fired
+
+    def add_reader_ignition_rate_loss(self, probabilities, valid_mask=None):
+        """Constrain the mean second-pass reader firing rate to its configured target."""
+        if not probabilities:
+            raise ValueError("reader ignition rate loss requires reader probabilities")
+        stack = torch.stack(probabilities, dim=0)
+        mask = (
+            torch.ones_like(stack[0]) if valid_mask is None
+            else valid_mask.to(device=stack.device, dtype=stack.dtype)
+        )
+        rate = (stack * mask.unsqueeze(0)).sum() / (
+            mask.sum().clamp_min(1.0) * stack.shape[0]
+        )
+        if self.training:
+            term = self.ignition_lambda * (rate - self.ignition_rate).square()
+            self._aux_loss = term if self._aux_loss is None else self._aux_loss + term
+        return rate
+
+    def _compete_writers(
+        self, h: torch.Tensor, candidates: torch.Tensor, *, expected_sources: int | None = None,
+    ):
         """Select among block-level writer representations, then pool the winners."""
         if self.competition_query is None or self.competition_key is None:
             raise ValueError("writer candidates were provided without configured competition")
         if candidates.ndim != 4 or candidates.shape[:2] != h.shape[:2]:
             raise ValueError("competition candidates must have shape (batch,time,sources,width)")
-        if candidates.shape[2] != len(self.competition_blocks):
+        if (expected_sources is not None and candidates.shape[2] != expected_sources):
             raise ValueError("competition candidate count does not match configured source blocks")
+        if candidates.shape[2] < 2:
+            raise ValueError("writer competition requires at least two candidate sources")
         scores = (
             self.competition_query(h.float()).unsqueeze(2)
             * self.competition_key(candidates.float())
@@ -269,6 +353,117 @@ class ParallelWorkspace(nn.Module):
             weights = soft_weights
         pooled = (weights.unsqueeze(-1) * candidates.float()).sum(2)
         return pooled, weights
+
+    def update_from_competition_sources(
+        self,
+        h: torch.Tensor,
+        state: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+        competition_sources: torch.Tensor,
+        expected_sources: int,
+        write_factors: tuple[tuple[torch.Tensor, torch.Tensor], ...],
+        shuffle_readback: bool = False,
+    ):
+        """Build a causal slot trajectory from a later layer competition stage.
+
+        This composes the new layer's write transition after all earlier write
+        transitions at each token, without injecting another read into the
+        writer block. The composed causal scan uses the chunk's incoming state,
+        so early tokens are never seeded from a later token's state.
+        """
+        if self.competition_query is None or self.competition_key is None:
+            raise ValueError("intermediate writer updates require configured competition")
+        if competition_sources is None:
+            raise ValueError("intermediate writer updates require captured layer sources")
+        if h.ndim != 3 or state.ndim != 3 or competition_sources.ndim != 4:
+            raise ValueError("invalid intermediate writer tensor ranks")
+        if competition_sources.shape[:2] != h.shape[:2]:
+            raise ValueError("intermediate writer candidates must align with hidden states")
+
+        with torch.autocast(device_type=h.device.type, enabled=False):
+            h = h.float()
+            source, source_weights = self._compete_writers(
+                h, competition_sources, expected_sources=expected_sources
+            )
+            write_weights = (
+                self.Wk(source) @ self.slot_keys.t() * self.scale
+            ).softmax(-1)
+            if self.write_topk:
+                values, indices = write_weights.topk(self.write_topk, dim=-1)
+                write_weights = torch.zeros_like(write_weights).scatter(-1, indices, values)
+                write_weights = write_weights / write_weights.sum(
+                    -1, keepdim=True
+                ).clamp_min(torch.finfo(write_weights.dtype).tiny)
+            update_gate = (torch.sigmoid(self.Wu(h)) * write_weights).clamp(max=0.1)
+            if valid_mask is not None:
+                update_gate = update_gate * valid_mask.unsqueeze(-1).to(update_gate.dtype)
+            slot_values = self.Wv(source)
+            factors = (*write_factors, (update_gate, slot_values))
+            effective_decay = torch.ones_like(update_gate)
+            effective_addition = None
+            for prior_gate, _prior_values in factors:
+                effective_decay = effective_decay * (1.0 - prior_gate)
+            suffix_decay = torch.ones_like(update_gate)
+            for prior_gate, prior_values in reversed(factors):
+                contribution = (
+                    (suffix_decay * prior_gate).unsqueeze(-1)
+                    * prior_values.unsqueeze(2)
+                )
+                effective_addition = (
+                    contribution if effective_addition is None
+                    else effective_addition + contribution
+                )
+                suffix_decay = suffix_decay * (1.0 - prior_gate)
+            slot_history = _affine_scan(
+                effective_decay,
+                effective_addition,
+                state.float(),
+                self.chunk,
+                self._scan_tril_mask,
+            )
+            next_state = slot_history[:, -1]
+            if self.read_before_write:
+                before_write = torch.cat(
+                    (state.float().unsqueeze(1), slot_history[:, :-1]), dim=1
+                )
+                visible_slots = self.readout_norm(before_write)
+            else:
+                visible_slots = self.readout_norm(slot_history)
+            if shuffle_readback:
+                if visible_slots.shape[0] > 1:
+                    visible_slots = visible_slots.roll(1, 0)
+                elif self.num_slots > 1:
+                    visible_slots = visible_slots.roll(1, 2)
+
+            mask = (
+                torch.ones(h.shape[:2], device=h.device, dtype=torch.float32)
+                if valid_mask is None else valid_mask.to(device=h.device, dtype=torch.float32)
+            )
+            denominator = mask.sum().clamp_min(1.0)
+            source_weights = source_weights.detach().float()
+            update_gate = update_gate.detach().float()
+            source_entropy = -(
+                source_weights.clamp_min(1e-8) * source_weights.clamp_min(1e-8).log()
+            ).sum(-1) / max(math.log(max(source_weights.shape[-1], 2)), 1e-8)
+            diagnostics = {
+                "writer_competition_entropy": (
+                    source_entropy * mask
+                ).sum() / denominator,
+                "writer_competition_top_probability": (
+                    source_weights.amax(-1) * mask
+                ).sum() / denominator,
+                "write_gate_mean": (
+                    update_gate.sum(-1) * mask
+                ).sum() / denominator,
+                **{
+                    f"writer_competition_source_{index}_frequency": (
+                        (source_weights.argmax(-1) == index).float() * mask
+                    ).sum() / denominator
+                    for index in range(source_weights.shape[-1])
+                },
+            }
+        return next_state, visible_slots, factors, diagnostics
 
     def _ignition_gate(self, probability: torch.Tensor, valid_mask: torch.Tensor | None):
         """Sample gates in training and select the same probability mass at eval."""
@@ -614,7 +809,9 @@ class ParallelWorkspace(nn.Module):
             if self.competition_blocks:
                 if competition_sources is None:
                     raise ValueError("configured writer competition requires layer source states")
-                src, source_competition = self._compete_writers(h, competition_sources)
+                src, source_competition = self._compete_writers(
+                    h, competition_sources, expected_sources=len(self.competition_blocks)
+                )
             else:
                 src = h
             w = (self.Wk(src) @ self.slot_keys.t() * self.scale).softmax(-1)
@@ -627,12 +824,19 @@ class ParallelWorkspace(nn.Module):
             # updating so a sparse broadcast gate cannot starve the write path.
             if self.Ws is not None:
                 sal = torch.sigmoid(self.Ws(h).squeeze(-1))
-                gate, ignition_fired = self._ignition_gate(sal, valid_mask)
+                if self.reader_conditioned_ignition:
+                    # The gate is computed later, after each reader has reacted
+                    # to the open first-pass broadcast.
+                    gate = torch.ones_like(sal)
+                    ignition_fired = torch.ones_like(sal)
+                else:
+                    gate, ignition_fired = self._ignition_gate(sal, valid_mask)
             if valid_mask is not None:  # padding never writes
                 u = u * valid_mask.unsqueeze(-1).to(u.dtype)
+            write_values = self.Wv(src)
             c = _affine_scan(
                 1.0 - u,
-                u.unsqueeze(-1) * self.Wv(src).unsqueeze(2),
+                u.unsqueeze(-1) * write_values.unsqueeze(2),
                 state.float(),
                 self.chunk,
                 self._scan_tril_mask,
@@ -703,7 +907,8 @@ class ParallelWorkspace(nn.Module):
                 )
                 if retrieval_loss is not None:
                     auxiliary_terms.append(self.retrieval_lambda * retrieval_loss)
-            if self.training and self.Ws is not None:
+            if (self.training and self.Ws is not None
+                    and not self.reader_conditioned_ignition):
                 _m = (torch.ones(h.shape[:2], device=h.device) if valid_mask is None
                       else valid_mask.float())
                 _rate = (sal * _m).sum() / _m.sum().clamp_min(1.0)
@@ -840,6 +1045,10 @@ class ParallelWorkspace(nn.Module):
             "readout": r,
             "retrieval_readout": retrieval_readout,
             "retrieval_hidden": h,
+            **(
+                {"write_factors": ((u, write_values),)}
+                if self.intermediate_write_stages else {}
+            ),
             **({"broadcast_gate": gate} if self.Ws is not None else {}),
             **({"slots": slots} if self.broadcast_blocks else {}),
             **(

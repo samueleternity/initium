@@ -206,6 +206,12 @@ def _parse_args():
               "gate only to the single feedback refinement and rebroadcast"),
     )
     parser.add_argument(
+        "--workspace-reader-conditioned-ignition",
+        action=argparse.BooleanOptionalAction, default=None,
+        help=("derive second-pass ignition from each selected reader's local input, "
+              "workspace message, and response; also enables feedback-only ignition"),
+    )
+    parser.add_argument(
         "--workspace-feedback-broadcast-blocks", nargs="+", type=int,
         help="readers receiving the second feedback broadcast (default: all configured readers)",
     )
@@ -215,6 +221,12 @@ def _parse_args():
                         help="backbone block outputs competing as workspace write sources")
     parser.add_argument("--workspace-competition-top-k", type=int,
                         help="0 uses soft competition; 1 selects one source with a straight-through estimator")
+    parser.add_argument(
+        "--workspace-intermediate-write-stage", dest="workspace_intermediate_write_stages",
+        nargs="+", type=int, action="append", default=None,
+        help=("additional competing writer blocks after the initial workspace update; "
+              "repeat the option for ordered stages, e.g. --workspace-intermediate-write-stage 4 5"),
+    )
     parser.add_argument("--workspace-broadcast-blocks", nargs="+", type=int)
     parser.add_argument("--workspace-kv-retrieval-weight", type=float,
                         help="contrastive readback-to-value loss weight for explicit synthetic key/value examples")
@@ -380,6 +392,7 @@ def _apply_cli_overrides(config, args):
         "workspace_ignition_lambda": "workspace_ignition_lambda",
         "workspace_recurrent_feedback": "workspace_recurrent_feedback",
         "workspace_ignition_feedback_only": "workspace_ignition_feedback_only",
+        "workspace_reader_conditioned_ignition": "workspace_reader_conditioned_ignition",
         "workspace_feedback_broadcast_blocks": "workspace_feedback_broadcast_blocks",
         "workspace_competition": "workspace_competition",
         "workspace_competition_top_k": "workspace_competition_top_k",
@@ -414,6 +427,10 @@ def _apply_cli_overrides(config, args):
                    if getattr(args, arg) is not None}
     if args.workspace_ignition_feedback_only:
         arch_values["workspace_recurrent_feedback"] = True
+    if args.workspace_reader_conditioned_ignition:
+        arch_values["workspace_ignition"] = True
+        arch_values["workspace_recurrent_feedback"] = True
+        arch_values["workspace_ignition_feedback_only"] = True
     if args.workspace_kv_data_dir is not None and args.workspace_read_before_write is None:
         arch_values["workspace_read_before_write"] = True
     if args.neuromod_combine is not None and args.no_neuromod_combine:
@@ -465,6 +482,10 @@ def _apply_cli_overrides(config, args):
             arch_values["workspace_competition"] = True
     elif args.workspace_competition is False:
         arch_values["workspace_competition_blocks"] = ()
+    if args.workspace_intermediate_write_stages is not None:
+        arch_values["workspace_intermediate_write_stages"] = tuple(
+            tuple(stage) for stage in args.workspace_intermediate_write_stages
+        )
     alpha_fields = {"dt": args.mod_alpha_dt, "a": args.mod_alpha_a, "B": args.mod_alpha_B,
                     "C": args.mod_alpha_C, "D": args.mod_alpha_D}
     if any(value is not None for value in alpha_fields.values()):

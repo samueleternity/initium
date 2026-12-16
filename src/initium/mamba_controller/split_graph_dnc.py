@@ -231,6 +231,8 @@ class SplitGraphDNC(nn.Module):
         memory_inter_layer_read_scale: float = 1.0,
         memory_topk: int | None = None,
         memory_position: str = "none",
+        memory_chunked_recompute: bool = False,
+        memory_attention_chunk_size: int = 128,
         delta_gate: bool = True,
         delta_chunk: int = 64,
         delta_use_fla: bool = False,
@@ -404,6 +406,12 @@ class SplitGraphDNC(nn.Module):
             raise ValueError("memory_position is only supported by KV memory")
         self.memory_type = memory_type
         self.memory_read_lag = int(memory_read_lag)
+        self.memory_chunked_recompute = bool(memory_chunked_recompute)
+        self.memory_attention_chunk_size = int(memory_attention_chunk_size)
+        if self.memory_attention_chunk_size < 1:
+            raise ValueError("memory_attention_chunk_size must be positive")
+        if self.memory_chunked_recompute and memory_type != "kv":
+            raise ValueError("chunked KV attention requires memory_type='kv'")
         self.memory_inter_layer_read = bool(inter_layer_memory_enabled)
         self.memory_inter_layer_read_every_block = bool(memory_inter_layer_read_every_block)
         if not math.isfinite(memory_inter_layer_read_scale) or memory_inter_layer_read_scale < 0:
@@ -414,7 +422,7 @@ class SplitGraphDNC(nn.Module):
             raise ValueError("workspace_kv_read_scale must be finite and >= 0")
         self.workspace_kv_read_scale = float(workspace_kv_read_scale)
         if self.workspace_write_to_kv and not (
-            workspace_enabled
+            (workspace_enabled or workspace_parallel_dense)
             and workspace_num_slots > 0
             and memory_type == "kv"
             and inter_layer_memory_enabled
@@ -436,6 +444,8 @@ class SplitGraphDNC(nn.Module):
                         memory_dv,
                         topk=memory_topk,
                         position_mode=memory_position,
+                        chunked_recompute=self.memory_chunked_recompute,
+                        attention_chunk_size=self.memory_attention_chunk_size,
                     )
                 else:
                     self.sequence_memory = GatedDeltaMemory(
@@ -1132,6 +1142,8 @@ class SplitGraphDNC(nn.Module):
                 position_mode=memory_position,
                 record_size=hidden_size * (2 if workspace_entity_keyed_writes else 1),
                 records_per_token=min(2, workspace_num_slots),
+                chunked_recompute=self.memory_chunked_recompute,
+                attention_chunk_size=self.memory_attention_chunk_size,
             )
             torch.random.set_rng_state(rng_state)
 
@@ -1540,6 +1552,9 @@ class SplitGraphDNC(nn.Module):
         """
         original_hx = hx
         chx, mhx, last_read = hx
+        eval_memory_override = getattr(self, "_initium_eval_pass_through_memory", None)
+        if eval_memory_override is not None:
+            pass_through_memory = bool(eval_memory_override)
         if (
             self._initium_carry
         ):  # segment-carry: recurrent stores survive after old tokens are dropped
@@ -1849,7 +1864,18 @@ class SplitGraphDNC(nn.Module):
                 if self.modulation_head is not None
                 else (),
                 interlayer_modulation_refresh=self.modulation_interlayer_refresh,
+                inter_layer_read=(inject_inter_layer_read if inter_layer_memory_enabled else None),
+                inter_layer_read_every_block=inter_layer_memory_every_block,
+                collect_workspace_kv_records=self.workspace_kv_memory is not None,
             )
+            if inter_layer_memory_enabled:
+                inter_layer_memory_read_done = True
+            if self.workspace_kv_memory is not None:
+                kv_records = self._ws_aux.get("kv_records")
+                kv_commit_mask = self._ws_aux.get("kv_commit_mask")
+                if kv_records is None or kv_commit_mask is None:
+                    raise RuntimeError("parallel workspace did not return KV write records")
+                workspace_kv_write_records = (kv_records, kv_commit_mask)
         elif self.workspace is not None:
             backbone_stages = (
                 list(self.backbone) if isinstance(self.backbone, nn.Sequential) else [self.backbone]
@@ -2477,6 +2503,8 @@ class SplitGraphDNC(nn.Module):
                     chx["_initium_workspace_kv_state"] = workspace_kv_state
             elif self.parallel_workspace is not None:
                 chx = {"_initium_workspace_state": workspace_state}
+                if self.workspace_kv_memory is not None:
+                    chx["_initium_workspace_kv_state"] = workspace_kv_state
                 if moe_workspace_states:
                     chx["_initium_moe_workspace_states"] = moe_workspace_states
             elif moe_workspace_states:

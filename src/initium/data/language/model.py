@@ -48,6 +48,19 @@ class LanguageWorldModel(nn.Module):
             activation_checkpointing=architecture.split_graph_activation_checkpointing,
             dnc_enabled=False,
             memory_type=architecture.memory_type,
+            memory_heads=architecture.memory_heads,
+            memory_dk=architecture.memory_dk,
+            memory_dv=architecture.memory_dv,
+            memory_read_lag=architecture.memory_read_lag,
+            memory_inter_layer_read=architecture.memory_inter_layer_read,
+            memory_inter_layer_read_every_block=architecture.memory_inter_layer_read_every_block,
+            memory_inter_layer_read_scale=architecture.memory_inter_layer_read_scale,
+            memory_topk=architecture.memory_topk,
+            memory_position=architecture.memory_position,
+            memory_chunked_recompute=architecture.memory_chunked_recompute,
+            memory_attention_chunk_size=architecture.memory_attention_chunk_size,
+            workspace_write_to_kv=architecture.workspace_write_to_kv,
+            workspace_kv_read_scale=architecture.workspace_kv_read_scale,
             workspace_token_id_input=architecture.workspace_token_id_input,
             workspace_parallel_dense=architecture.workspace_parallel_dense,
             workspace_block_index=architecture.workspace_block_index,
@@ -146,6 +159,7 @@ class LanguageWorldModel(nn.Module):
             workspace_token_diagnostics = []
             moe_workspace_diagnostics = []
             carry = None
+            memory_carry = None
             state = None
             workspace = getattr(self.backbone, "parallel_workspace", None)
             requested_query_positions = (
@@ -161,12 +175,13 @@ class LanguageWorldModel(nn.Module):
                 valid = piece.ne(self.pad_token_id)
                 time_major, state = self.backbone(
                     piece,
-                    (carry, None, None),
+                    (carry, memory_carry, None),
                     reset_experience=reset_state if carry is None else False,
                     sequence_valid_mask=valid,
                     prediction_valid_mask=valid,
                 )
                 carry = state[0]
+                memory_carry = state[1]
                 if carry is None:
                     raise RuntimeError("workspace state was not returned for chunk carry")
                 hiddens.append(time_major.transpose(0, 1))

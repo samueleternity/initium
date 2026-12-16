@@ -537,6 +537,7 @@ class ParallelWorkspace(nn.Module):
     def forward(
         self, h, state, valid_mask=None, bypass=False, shuffle_readback=False,
         routed=None, permute_readback=False, competition_sources=None,
+        collect_kv_records: bool = False,
     ):
         self._aux_loss = None
         self.last_retrieval_readout = None
@@ -547,7 +548,7 @@ class ParallelWorkspace(nn.Module):
         if torch.is_grad_enabled() or h.shape[1] <= seg or self.broadcast_blocks:
             result = self._forward_seg(
                 h, state, valid_mask, bypass, shuffle_readback, routed, permute_readback,
-                competition_sources,
+                competition_sources, collect_kv_records,
             )
             self.last_retrieval_readout = result[2].get("retrieval_readout")
             self.last_retrieval_hidden = result[2].get("retrieval_hidden")
@@ -564,6 +565,7 @@ class ParallelWorkspace(nn.Module):
         diagnostic_sums: dict[str, torch.Tensor] = {}
         diagnostic_weight = h.new_zeros((), dtype=torch.float32)
         token_diagnostic_parts: dict[str, list[torch.Tensor]] = {}
+        kv_record_parts, kv_mask_parts = [], []
         for s in range(0, h.shape[1], seg):
             self._token_diagnostic_segment_start = s
             segment_mask = None if valid_mask is None else valid_mask[:, s : s + seg]
@@ -576,6 +578,7 @@ class ParallelWorkspace(nn.Module):
                 None if routed is None else routed[:, s : s + seg],
                 permute_readback,
                 None if competition_sources is None else competition_sources[:, s : s + seg],
+                collect_kv_records,
             )
             deltas.append(d)
             if "readout" in aux:
@@ -584,6 +587,9 @@ class ParallelWorkspace(nn.Module):
                 retrieval_readouts.append(aux["retrieval_readout"])
             if "retrieval_hidden" in aux:
                 retrieval_hiddens.append(aux["retrieval_hidden"])
+            if "kv_records" in aux:
+                kv_record_parts.append(aux["kv_records"])
+                kv_mask_parts.append(aux["kv_commit_mask"])
             if "token_diagnostics" in aux:
                 for name, value in aux["token_diagnostics"].items():
                     token_diagnostic_parts.setdefault(name, []).append(value)
@@ -641,6 +647,9 @@ class ParallelWorkspace(nn.Module):
         if self.last_retrieval_readout is not None:
             aux["retrieval_readout"] = self.last_retrieval_readout
             aux["retrieval_hidden"] = self.last_retrieval_hidden
+        if kv_record_parts:
+            aux["kv_records"] = torch.cat(kv_record_parts, dim=1)
+            aux["kv_commit_mask"] = torch.cat(kv_mask_parts, dim=1)
         return torch.cat(deltas, 1), state, aux
 
     def _retrieval_objective(self, h, readout, valid_mask, *, deterministic: bool):
@@ -800,6 +809,7 @@ class ParallelWorkspace(nn.Module):
     def _forward_seg(
         self, h, state, valid_mask=None, bypass=False, shuffle_readback=False,
         routed=None, permute_readback=False, competition_sources=None,
+        collect_kv_records: bool = False,
     ):
         """h: (B,T,D); state: (B,S,D). Returns (delta (B,T,D) fp32, new_state, aux)."""
         with torch.autocast(device_type=h.device.type, enabled=False):
@@ -842,6 +852,21 @@ class ParallelWorkspace(nn.Module):
                 self._scan_tril_mask,
             )
             new_state = c[:, -1]
+            kv_records = kv_commit_mask = None
+            if collect_kv_records:
+                record_count = min(2, self.num_slots)
+                _record_weights, record_indices = w.topk(record_count, dim=-1)
+                kv_records = c.gather(
+                    2,
+                    record_indices.unsqueeze(-1).expand(-1, -1, -1, c.shape[-1]),
+                )
+                kv_commit_mask = torch.ones(
+                    record_indices.shape, device=h.device, dtype=torch.bool
+                )
+                if valid_mask is not None:
+                    kv_commit_mask &= valid_mask.unsqueeze(-1).bool()
+                selected_write_mass = u.gather(2, record_indices)
+                kv_commit_mask &= selected_write_mass.gt(0)
             previous_c = torch.cat((state.float().unsqueeze(1), c[:, :-1]), dim=1)
             cr_after_write = self.readout_norm(c)
             cr_before_write = self.readout_norm(previous_c)
@@ -918,6 +943,11 @@ class ParallelWorkspace(nn.Module):
             self._aux_loss = (
                 sum(auxiliary_terms[1:], auxiliary_terms[0]) if auxiliary_terms else None
             )
+            if collect_kv_records:
+                # The bridge stores the post-write contents of the two most
+                # addressed slots. Invalid and zero-write positions are masked.
+                self._last_kv_records = kv_records
+                self._last_kv_commit_mask = kv_commit_mask
             with torch.no_grad():
                 mask = (
                     torch.ones(h.shape[:2], device=h.device, dtype=torch.float32)
@@ -1045,6 +1075,10 @@ class ParallelWorkspace(nn.Module):
             "readout": r,
             "retrieval_readout": retrieval_readout,
             "retrieval_hidden": h,
+            **(
+                {"kv_records": kv_records, "kv_commit_mask": kv_commit_mask}
+                if collect_kv_records else {}
+            ),
             **(
                 {"write_factors": ((u, write_values),)}
                 if self.intermediate_write_stages else {}

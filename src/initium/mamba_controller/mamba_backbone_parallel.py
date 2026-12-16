@@ -766,6 +766,9 @@ class MambaBackboneParallel(nn.Module):
         modulation_fn=None,
         mod_blocks=(),
         interlayer_modulation_refresh: bool = False,
+        inter_layer_read=None,
+        inter_layer_read_every_block: bool = False,
+        collect_workspace_kv_records: bool = False,
     ):
         """Run the dense workspace and/or recurrent MoE broadcast paths.
 
@@ -879,6 +882,10 @@ class MambaBackboneParallel(nn.Module):
                     ).scatter_add_(2, _ix.long(), _wt.float())
                 else:
                     h = moe_block(h, token_mask=token_mask)
+            if (inter_layer_read is not None
+                    and (i == 0 or (inter_layer_read_every_block
+                                    and i < len(self.blocks) - 1))):
+                h = inter_layer_read(h, i)
             if (workspace is not None
                     and i in getattr(workspace, "competition_blocks", ())):
                 # Capture this block's contextual representation before the
@@ -913,6 +920,7 @@ class MambaBackboneParallel(nn.Module):
                     permute_readback=permute_readback,
                     routed=routed,
                     competition_sources=source_states,
+                    collect_kv_records=collect_workspace_kv_records,
                 )
                 if route_code is not None:
                     aux["route_code"] = route_code

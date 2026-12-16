@@ -37,6 +37,19 @@ class ArchitectureConfig:
     mamba_d_conv: int = 4
     mamba_expand: int = 2
     memory_type: str = "none"
+    memory_heads: int = 4
+    memory_dk: int = 64
+    memory_dv: int = 64
+    memory_read_lag: int = 1
+    memory_inter_layer_read: bool = False
+    memory_inter_layer_read_every_block: bool = False
+    memory_inter_layer_read_scale: float = 0.1
+    memory_topk: int | None = None
+    memory_position: str = "none"
+    memory_chunked_recompute: bool = False
+    memory_attention_chunk_size: int = 128
+    workspace_write_to_kv: bool = False
+    workspace_kv_read_scale: float = 0.1
     workspace_token_id_input: bool = True
     workspace_parallel_dense: bool = True
     workspace_block_index: int = 1
@@ -237,8 +250,48 @@ class ArchitectureConfig:
             raise ValueError(
                 "intermediate writer stages are currently evaluated without ignition feedback"
             )
-        if self.memory_type != "none":
-            raise ValueError("the selected parallel dense workspace requires memory_type='none'")
+        if self.memory_type not in {"none", "kv"}:
+            raise ValueError("language training supports memory_type none or kv")
+        if min(self.memory_heads, self.memory_dk, self.memory_dv) < 1:
+            raise ValueError("KV memory dimensions must be positive")
+        if self.memory_read_lag not in (0, 1):
+            raise ValueError("KV memory read lag must be 0 or 1")
+        if self.memory_topk is not None and self.memory_topk < 1:
+            raise ValueError("KV memory top-k must be positive")
+        if self.memory_attention_chunk_size < 1:
+            raise ValueError("memory attention chunk size must be positive")
+        if self.memory_chunked_recompute and self.memory_type != "kv":
+            raise ValueError("chunked KV attention requires memory_type='kv'")
+        if self.memory_position not in {"none", "rope"}:
+            raise ValueError("KV memory position must be none or rope")
+        if self.memory_position == "rope" and self.memory_type != "kv":
+            raise ValueError("RoPE memory positions require memory_type='kv'")
+        if self.memory_topk is not None and self.memory_type != "kv":
+            raise ValueError("KV memory top-k requires memory_type='kv'")
+        interlayer_memory_enabled = (
+            self.memory_inter_layer_read or self.memory_inter_layer_read_every_block
+        )
+        if self.memory_inter_layer_read and self.memory_inter_layer_read_every_block:
+            raise ValueError("choose single-boundary or every-block KV reads, not both")
+        if interlayer_memory_enabled and self.memory_type != "kv":
+            raise ValueError("inter-layer memory reads require memory_type='kv'")
+        if interlayer_memory_enabled and self.split_graph_num_blocks < 2:
+            raise ValueError("inter-layer KV reads require at least two backbone blocks")
+        if (not math.isfinite(self.memory_inter_layer_read_scale)
+                or self.memory_inter_layer_read_scale < 0):
+            raise ValueError("inter-layer KV read scale must be finite and nonnegative")
+        if (not math.isfinite(self.workspace_kv_read_scale)
+                or self.workspace_kv_read_scale < 0):
+            raise ValueError("workspace KV read scale must be finite and nonnegative")
+        if self.workspace_write_to_kv and not (
+            self.workspace_parallel_dense and self.memory_type == "kv"
+            and self.memory_inter_layer_read_every_block
+            and bool(self.workspace_broadcast_blocks)
+        ):
+            raise ValueError(
+                "workspace-to-KV requires parallel dense workspace, KV memory, and "
+                "inter-layer reads after every block with at least one configured reader"
+            )
         if not self.workspace_token_id_input:
             raise ValueError("language model assembly requires workspace token-ID input")
         if not self.fp32:
@@ -468,6 +521,24 @@ def core_training_args(config: ArchitectureConfig | None = None) -> list[str]:
         "--total-steps", str(cfg.total_steps), "--checkpoint-every", str(cfg.checkpoint_every),
         "--seed", str(cfg.seed), "--fp32", "--no-segment-diagnostics",
     ]
+    if cfg.memory_inter_layer_read:
+        args.append("--memory-inter-layer-read")
+    if cfg.memory_inter_layer_read_every_block:
+        args.append("--memory-inter-layer-read-every-block")
+    if cfg.memory_inter_layer_read or cfg.memory_inter_layer_read_every_block:
+        args.extend(("--memory-inter-layer-read-scale", str(cfg.memory_inter_layer_read_scale)))
+    if cfg.memory_type == "kv":
+        args.extend(("--memory-heads", str(cfg.memory_heads), "--memory-dk", str(cfg.memory_dk),
+                     "--memory-dv", str(cfg.memory_dv), "--memory-read-lag",
+                     str(cfg.memory_read_lag), "--memory-position", cfg.memory_position))
+        if cfg.memory_topk is not None:
+            args.extend(("--memory-topk", str(cfg.memory_topk)))
+    if cfg.memory_chunked_recompute:
+        args.extend(("--memory-chunked-recompute", "--memory-attention-chunk-size",
+                     str(cfg.memory_attention_chunk_size)))
+    if cfg.workspace_write_to_kv:
+        args.extend(("--workspace-write-to-kv", "--workspace-kv-read-scale",
+                     str(cfg.workspace_kv_read_scale)))
     if cfg.modulation:
         args.append("--modulation")
     if cfg.neuromod_loss_outlier_gating:

@@ -152,6 +152,26 @@ def _parse_args():
     parser.add_argument("--split-graph-mamba-d-state", type=int)
     parser.add_argument("--split-graph-mamba-d-conv", type=int)
     parser.add_argument("--split-graph-mamba-expand", type=int)
+    parser.add_argument("--memory-type", choices=("none", "kv"))
+    parser.add_argument("--memory-heads", type=int)
+    parser.add_argument("--memory-dk", type=int)
+    parser.add_argument("--memory-dv", type=int)
+    parser.add_argument("--memory-read-lag", type=int, choices=(0, 1))
+    parser.add_argument("--memory-inter-layer-read", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--memory-inter-layer-read-every-block",
+                        action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--memory-inter-layer-read-scale", type=float)
+    parser.add_argument("--memory-topk", type=int)
+    parser.add_argument("--memory-position", choices=("none", "rope"))
+    parser.add_argument("--memory-chunked-recompute",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="chunk KV attention queries and recompute each chunk in backward")
+    parser.add_argument("--memory-attention-chunk-size", type=int,
+                        help="query tokens per recomputed KV attention chunk (default: 128)")
+    parser.add_argument("--workspace-write-to-kv", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="store dense workspace slot writes in the causal KV sidecar")
+    parser.add_argument("--workspace-kv-read-scale", type=float)
     parser.add_argument("--workspace-token-id-input", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--workspace-parallel-dense", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--workspace-block-index", type=int)
@@ -363,6 +383,20 @@ def _apply_cli_overrides(config, args):
         "split_graph_mamba_d_state": "mamba_d_state",
         "split_graph_mamba_d_conv": "mamba_d_conv",
         "split_graph_mamba_expand": "mamba_expand",
+        "memory_type": "memory_type",
+        "memory_heads": "memory_heads",
+        "memory_dk": "memory_dk",
+        "memory_dv": "memory_dv",
+        "memory_read_lag": "memory_read_lag",
+        "memory_inter_layer_read": "memory_inter_layer_read",
+        "memory_inter_layer_read_every_block": "memory_inter_layer_read_every_block",
+        "memory_inter_layer_read_scale": "memory_inter_layer_read_scale",
+        "memory_topk": "memory_topk",
+        "memory_position": "memory_position",
+        "memory_chunked_recompute": "memory_chunked_recompute",
+        "memory_attention_chunk_size": "memory_attention_chunk_size",
+        "workspace_write_to_kv": "workspace_write_to_kv",
+        "workspace_kv_read_scale": "workspace_kv_read_scale",
         "workspace_token_id_input": "workspace_token_id_input",
         "workspace_parallel_dense": "workspace_parallel_dense",
         "workspace_block_index": "workspace_block_index",
@@ -804,6 +838,7 @@ def _evaluate_workspace_dependency(
     cuda_rng_state = torch.cuda.get_rng_state_all() if device.type == "cuda" else None
     old_bypass = backbone.workspace_eval_bypass
     old_shuffle = backbone.workspace_eval_shuffle_readback
+    old_memory_override = getattr(backbone, "_initium_eval_pass_through_memory", None)
     was_training = model.training
     values = {}
     full_workspace_diagnostics = []
@@ -863,9 +898,52 @@ def _evaluate_workspace_dependency(
                 values[f"workspace_{label}_{objective}_loss"] = (
                     total_loss / max(total_weight, 1)
                 )
+        if getattr(backbone, "sequence_memory_enabled", False):
+            # Hold the workspace in its normal/full condition and ablate only
+            # the causal sequence KV path. Both scores use these exact rows.
+            backbone.workspace_eval_bypass = old_bypass
+            backbone.workspace_eval_shuffle_readback = False
+            for label, pass_memory in (("full", True), ("bypass", False)):
+                backbone._initium_eval_pass_through_memory = pass_memory
+                for objective, rows_by_batch in rows_by_objective.items():
+                    total_loss, total_weight = 0.0, 0.0
+                    with torch.inference_mode():
+                        for rows in rows_by_batch:
+                            bundle = _forward_loss(
+                                model, collator, tokenizer, device, objective, rows,
+                                split="validation",
+                            )
+                            loss = getattr(bundle, objective)
+                            if loss is None:
+                                continue
+                            if objective in {"text", "dialogue", "workspace_kv"}:
+                                if objective == "text":
+                                    batch = collator.text(rows)
+                                elif objective == "dialogue":
+                                    encoded = _make_dialogues(
+                                        rows, tokenizer, collator.max_length,
+                                        split="validation",
+                                    )
+                                    batch = collator.dialogue(encoded)
+                                else:
+                                    batch = collator.workspace_key_value(rows)
+                                weight = int(
+                                    batch["labels"][:, 1:].ne(-100).sum().item()
+                                )
+                            elif objective == "transition":
+                                weight = int(collator.transition(rows)["valid"].sum().item())
+                            else:
+                                weight = len(rows)
+                            if weight:
+                                total_loss += float(loss) * weight
+                                total_weight += weight
+                    values[f"memory_{label}_{objective}_loss"] = (
+                        total_loss / max(total_weight, 1)
+                    )
     finally:
         backbone.workspace_eval_bypass = old_bypass
         backbone.workspace_eval_shuffle_readback = old_shuffle
+        backbone._initium_eval_pass_through_memory = old_memory_override
         model.train(was_training)
         torch.set_rng_state(cpu_rng_state)
         if cuda_rng_state is not None:
@@ -884,6 +962,13 @@ def _evaluate_workspace_dependency(
         values[f"workspace_{objective}_shuffle_dependency_drop"] = (
             shuffle_delta / max(abs(full), 1e-8)
         )
+        if getattr(backbone, "sequence_memory_enabled", False):
+            memory_full = values[f"memory_full_{objective}_loss"]
+            memory_bypass_delta = values[f"memory_bypass_{objective}_loss"] - memory_full
+            values[f"memory_{objective}_bypass_loss_delta"] = memory_bypass_delta
+            values[f"memory_{objective}_dependency_drop"] = (
+                memory_bypass_delta / max(abs(memory_full), 1e-8)
+            )
     # Keep the original text-only metric names for existing log consumers.
     if "text" in rows_by_objective:
         values["workspace_bypass_loss_delta"] = values["workspace_text_bypass_loss_delta"]
@@ -892,6 +977,9 @@ def _evaluate_workspace_dependency(
         values["workspace_shuffle_dependency_drop"] = (
             values["workspace_text_shuffle_dependency_drop"]
         )
+        if getattr(backbone, "sequence_memory_enabled", False):
+            values["memory_bypass_loss_delta"] = values["memory_text_bypass_loss_delta"]
+            values["memory_dependency_drop"] = values["memory_text_dependency_drop"]
     total_weight = sum(weight for weight in active_weights.values() if weight > 0)
     if total_weight > 0:
         for label in ("full", "bypass", "shuffle"):
@@ -913,6 +1001,19 @@ def _evaluate_workspace_dependency(
             values["workspace_total_shuffle_loss_delta"]
             / max(abs(values["workspace_total_full_loss"]), 1e-8)
         )
+        if getattr(backbone, "sequence_memory_enabled", False):
+            for label in ("full", "bypass"):
+                values[f"memory_total_{label}_loss"] = sum(
+                    active_weights[obj] * values[f"memory_{label}_{obj}_loss"]
+                    for obj in rows_by_objective if active_weights[obj] > 0
+                ) / total_weight
+            values["memory_total_bypass_loss_delta"] = (
+                values["memory_total_bypass_loss"] - values["memory_total_full_loss"]
+            )
+            values["memory_total_dependency_drop"] = (
+                values["memory_total_bypass_loss_delta"]
+                / max(abs(values["memory_total_full_loss"]), 1e-8)
+            )
     diagnostic_names = set().union(*(row.keys() for row in full_workspace_diagnostics))
     for name in diagnostic_names:
         observed = [row[name] for row in full_workspace_diagnostics if name in row]
@@ -1221,6 +1322,7 @@ def _runtime_diagnostics(model, trainer, device) -> dict:
             _module_diagnostics(getattr(pws, "last_diag", {}))
             | ({"write_topk": float(pws.write_topk)} if pws is not None else {})
             | _module_diagnostics(broadcast_diag)
+            | _module_diagnostics(getattr(model.backbone, "workspace_kv_diagnostics", {}))
         ),
         "moe_routing": _module_diagnostics(moe_routing_diag),
         "modulation": _module_diagnostics(getattr(modulation, "last_diagnostics", {})),

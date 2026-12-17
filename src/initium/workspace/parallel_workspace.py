@@ -765,7 +765,10 @@ class ParallelWorkspace(nn.Module):
             query = self.retrieval_query(
                 torch.cat((readout[batch_indices, anchor_indices], lag_code), dim=-1)
             )
-            keys = self.retrieval_key(h[batch_indices[:, None], candidate_indices].detach())
+            retrieval_key = self.retrieval_key
+            if retrieval_key is None:
+                raise RuntimeError("lag retrieval requires a key projection")
+            keys = retrieval_key(h[batch_indices[:, None], candidate_indices].detach())
             logits = (F.normalize(query, dim=-1).unsqueeze(1) * F.normalize(keys, dim=-1)).sum(
                 -1
             ) / self.retrieval_temperature

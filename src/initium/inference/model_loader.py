@@ -230,9 +230,7 @@ def _build_split_graph(c: _Cfg, input_dim, hidden, nr_cells, cell_size, read_hea
         workspace_block_index=c.get("workspace_block_index", 1),
         workspace_key_dim=c.get("workspace_key_dim", 64),
         workspace_scan_chunk=c.get("workspace_scan_chunk", 32),
-        workspace_readback_prediction_lambda=c.get(
-            "workspace_readback_prediction_lambda", 0.0
-        ),
+        workspace_readback_prediction_lambda=c.get("workspace_readback_prediction_lambda", 0.0),
         workspace_read_before_write=c.get("workspace_read_before_write", False),
         workspace_retrieval_lambda=c.get("workspace_retrieval_lambda", 0.0),
         workspace_retrieval_mode=c.get("workspace_retrieval_mode", "lag"),
@@ -251,9 +249,7 @@ def _build_split_graph(c: _Cfg, input_dim, hidden, nr_cells, cell_size, read_hea
         modulation_alphas=c.get("modulation_alphas", None),
         modulation_lambda=c.get("modulation_lambda", 0.0),
         modulation_temporal_lambda=c.get("modulation_temporal_lambda", 0.0),
-        modulation_responsiveness_max_log_gain=c.get(
-            "modulation_responsiveness_max_log_gain", 0.5
-        ),
+        modulation_responsiveness_max_log_gain=c.get("modulation_responsiveness_max_log_gain", 0.5),
         modulation_responsiveness_lambda=c.get("modulation_responsiveness_lambda", 0.0),
         modulation_meta_responsiveness=c.get("modulation_meta_responsiveness", False),
         workspace_slot_readout=c.get("workspace_slot_readout", False),

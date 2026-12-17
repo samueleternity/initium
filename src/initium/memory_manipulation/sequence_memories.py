@@ -422,9 +422,7 @@ class CausalKVMemory(SequenceMemory):
             for start in range(0, q.shape[-2], self.attention_chunk_size):
                 end = min(start + self.attention_chunk_size, q.shape[-2])
                 q_chunk = q[..., start:end, :]
-                mask_chunk = allowed[..., start:end, :].expand(
-                    -1, q.shape[1], -1, -1
-                )
+                mask_chunk = allowed[..., start:end, :].expand(-1, q.shape[1], -1, -1)
                 if self.topk is not None and keys.shape[-2] > self.topk:
                     scores = torch.matmul(q_chunk.float(), keys.float().transpose(-2, -1))
                     scores.mul_(self.key_size**-0.5)
@@ -446,16 +444,20 @@ class CausalKVMemory(SequenceMemory):
                 if torch.is_grad_enabled() and any(
                     tensor.requires_grad for tensor in (q_chunk, keys, values)
                 ):
-                    outputs.append(checkpoint(
-                        attend, q_chunk, keys, values, mask_chunk, use_reentrant=False
-                    ))
+                    outputs.append(
+                        checkpoint(attend, q_chunk, keys, values, mask_chunk, use_reentrant=False)
+                    )
                 else:
                     outputs.append(attend(q_chunk, keys, values, mask_chunk))
-            out = torch.cat(outputs, dim=-2) if outputs else q.new_zeros(
-                (*q.shape[:-1], values.shape[-1])
+            out = (
+                torch.cat(outputs, dim=-2)
+                if outputs
+                else q.new_zeros((*q.shape[:-1], values.shape[-1]))
             )
-            has_allowed_key = torch.cat(context_masks, dim=-2) if context_masks else (
-                allowed.any(dim=-1, keepdim=True).expand(-1, q.shape[1], -1, -1)
+            has_allowed_key = (
+                torch.cat(context_masks, dim=-2)
+                if context_masks
+                else (allowed.any(dim=-1, keepdim=True).expand(-1, q.shape[1], -1, -1))
             )
             if diagnostic_masks:
                 allowed = torch.cat(diagnostic_masks, dim=-2)

@@ -1509,8 +1509,17 @@ class WorkspaceBroadcast(nn.Module):
             compiled_step = self._get_compiled_recurrence_step()
             with torch.autocast(device_type="cuda", enabled=False):
                 result = compiled_step(
-                    selected, weights, routes, write_keys, write_values, read_queries,
-                    state, zeros, zeros, random_scores, None,
+                    selected,
+                    weights,
+                    routes,
+                    write_keys,
+                    write_values,
+                    read_queries,
+                    state,
+                    zeros,
+                    zeros,
+                    random_scores,
+                    None,
                 )
         except Exception as exc:
             self._compiled_recurrence_failed = True

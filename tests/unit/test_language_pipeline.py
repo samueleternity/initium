@@ -35,9 +35,19 @@ class TinyTokenizer:
     """Word tokenizer with the language pipeline's special-token contract."""
 
     specials = [
-        "<pad>", "<unk>", "<bos>", "<eos>", "<system>", "<user>",
-        "<assistant>", "<tool>", "<turn_end>", "<state>", "<action>",
-        "<memory>", "<refusal>",
+        "<pad>",
+        "<unk>",
+        "<bos>",
+        "<eos>",
+        "<system>",
+        "<user>",
+        "<assistant>",
+        "<tool>",
+        "<turn_end>",
+        "<state>",
+        "<action>",
+        "<memory>",
+        "<refusal>",
     ]
 
     def __init__(self):
@@ -81,11 +91,24 @@ def test_state_transition_and_paraphrase_pair_preserve_world_facts():
 
     subject = state.relations[0].subject
     old_place = state.relations[0].object
-    new_place = next(place for place in (
-        "the kitchen", "the garden", "the office", "the hallway", "the studio",
-        "the library", "the workshop", "the balcony", "the attic", "the cellar",
-        "the lobby", "the garage",
-    ) if place != old_place)
+    new_place = next(
+        place
+        for place in (
+            "the kitchen",
+            "the garden",
+            "the office",
+            "the hallway",
+            "the studio",
+            "the library",
+            "the workshop",
+            "the balcony",
+            "the attic",
+            "the cellar",
+            "the lobby",
+            "the garage",
+        )
+        if place != old_place
+    )
     valid = apply_action(state, f"move {subject} to {new_place}")
     assert valid.valid
     assert valid.after.time == state.time + 1
@@ -111,18 +134,26 @@ def test_synthetic_state_files_have_split_task_rows(tmp_path):
     assert len(logic) == 24
     assert all(row["split"] == stable_split(row["state_id"]) for row in views + transitions + logic)
     assert {row["label"] for row in logic} == {
-        "valid_transition", "invalid_transition", "relation_composition_true",
-        "relation_composition_false", "contradiction", "consistent",
-        "counterfactual_changed", "counterfactual_unchanged",
+        "valid_transition",
+        "invalid_transition",
+        "relation_composition_true",
+        "relation_composition_false",
+        "contradiction",
+        "consistent",
+        "counterfactual_changed",
+        "counterfactual_unchanged",
     }
 
 
 def test_dialogue_encoder_supervises_assistant_turns_only(tokenizer):
-    dialogue = Dialogue("conv-1", (
-        DialogueTurn("system", "be brief"),
-        DialogueTurn("user", "hello there"),
-        DialogueTurn("assistant", "hello back"),
-    ))
+    dialogue = Dialogue(
+        "conv-1",
+        (
+            DialogueTurn("system", "be brief"),
+            DialogueTurn("user", "hello there"),
+            DialogueTurn("assistant", "hello back"),
+        ),
+    )
     encoded = encode_dialogue(dialogue, tokenizer)
     role_ids = [tokenizer.token_to_id(f"<{role}>") for role in ("system", "user", "assistant")]
     assert encoded["input_ids"][0] == role_ids[0]
@@ -134,14 +165,32 @@ def test_dialogue_encoder_supervises_assistant_turns_only(tokenizer):
 
 def test_dialogue_reader_rejects_empty_turns_and_unknown_roles(tmp_path):
     path = tmp_path / "dialogue.jsonl"
-    path.write_text(json.dumps({"conversation_id": "x", "turns": [
-        {"role": "alien", "content": "hello"},
-    ]}) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(
+            {
+                "conversation_id": "x",
+                "turns": [
+                    {"role": "alien", "content": "hello"},
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="invalid roles"):
         list(read_dialogues(path))
-    path.write_text(json.dumps({"conversation_id": "x", "turns": [
-        {"role": "user", "content": "  "},
-    ]}) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(
+            {
+                "conversation_id": "x",
+                "turns": [
+                    {"role": "user", "content": "  "},
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="empty turn"):
         list(read_dialogues(path))
 
@@ -152,49 +201,72 @@ def test_collators_build_all_language_task_shapes_and_masks(tokenizer):
     assert text["input_ids"].shape == (2, 3)
     assert text["labels"][1, 1:].tolist() == [-100, -100]
 
-    same = collator.same_state([
-        {"state_id": "s1", "first": "Mira in kitchen", "second": "Mira kitchen"},
-        {"state_id": "s2", "first": "key on desk", "second": "desk holds key"},
-    ])
+    same = collator.same_state(
+        [
+            {"state_id": "s1", "first": "Mira in kitchen", "second": "Mira kitchen"},
+            {"state_id": "s2", "first": "key on desk", "second": "desk holds key"},
+        ]
+    )
     assert same["first_ids"].shape == same["second_ids"].shape
     assert same["state_ids"] == ["s1", "s2"]
     with pytest.raises(ValueError, match="state_id"):
         collator.same_state([{"first": "one", "second": "two"}])
 
-    state = {"time": 0, "entities": ["Mira"], "relations": [
-        {"subject": "Mira", "relation": "is in", "object": "the kitchen"},
-    ]}
-    transition = collator.transition([{
-        "before": state, "after": state, "action": "move Mira to the garden", "valid": True,
-    }])
+    state = {
+        "time": 0,
+        "entities": ["Mira"],
+        "relations": [
+            {"subject": "Mira", "relation": "is in", "object": "the kitchen"},
+        ],
+    }
+    transition = collator.transition(
+        [
+            {
+                "before": state,
+                "after": state,
+                "action": "move Mira to the garden",
+                "valid": True,
+            }
+        ]
+    )
     assert transition["action_ids"].shape == (1,)
     assert transition["valid"].tolist() == [True]
 
-    logic = collator.logic([
-        {"query": "is move valid", "label": "valid_transition"},
-        {"query": "is move valid", "label": "contradiction"},
-    ])
+    logic = collator.logic(
+        [
+            {"query": "is move valid", "label": "valid_transition"},
+            {"query": "is move valid", "label": "contradiction"},
+        ]
+    )
     assert logic["labels"].tolist() == [0, 4]
     with pytest.raises(ValueError, match="unknown logic label"):
         collator.logic([{"query": "q", "label": "unknown"}])
 
-    dialogue = collator.dialogue([{
-        "input_ids": [4, 17, 8, 6, 18, 8],
-        "labels": [-100, -100, -100, 6, 18, 8],
-    }])
+    dialogue = collator.dialogue(
+        [
+            {
+                "input_ids": [4, 17, 8, 6, 18, 8],
+                "labels": [-100, -100, -100, 6, 18, 8],
+            }
+        ]
+    )
     assert dialogue["labels"].tolist() == [[-100, -100, -100, 6, 18, 8]]
 
 
 def test_workspace_kv_collator_preserves_bindings_and_single_answer_target(tokenizer):
     collator = LanguageCollator(tokenizer, max_length=8)
-    batch = collator.workspace_key_value([{
-        "input_ids": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
-        "value_positions": [1, 3],
-        "query_position": 7,
-        "answer_position": 8,
-        "answer_token_id": 29,
-        "target_index": 1,
-    }])
+    batch = collator.workspace_key_value(
+        [
+            {
+                "input_ids": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+                "value_positions": [1, 3],
+                "query_position": 7,
+                "answer_position": 8,
+                "answer_token_id": 29,
+                "target_index": 1,
+            }
+        ]
+    )
     assert batch["input_ids"].shape == (1, 8)
     assert batch["value_positions"].tolist() == [[1, 3]]
     assert batch["query_positions"].tolist() == [5]
@@ -264,8 +336,9 @@ def test_workspace_kv_losses_and_answer_metrics_use_target_positions():
 
 def test_jsonl_and_packed_streams_resume_at_the_same_next_batch(tmp_path):
     shard = tmp_path / "rows.jsonl"
-    shard.write_text("".join(json.dumps({"id": i, "split": "train"}) + "\n"
-                                for i in range(7)), encoding="utf-8")
+    shard.write_text(
+        "".join(json.dumps({"id": i, "split": "train"}) + "\n" for i in range(7)), encoding="utf-8"
+    )
     stream = JsonlBatchStream([shard], batch_size=2, seed=23)
     stream.next_batch()
     state = stream.state_dict()
@@ -276,13 +349,21 @@ def test_jsonl_and_packed_streams_resume_at_the_same_next_batch(tmp_path):
     packed_path = tmp_path / "tokens.u16"
     np.arange(50, dtype=np.uint16).astype("<u2").tofile(packed_path)
     packed = PackedTokenBatchStream(
-        packed_path, token_count=50, batch_size=2, sequence_length=8, seed=31,
+        packed_path,
+        token_count=50,
+        batch_size=2,
+        sequence_length=8,
+        seed=31,
     )
     packed.next_batch()
     packed_state = packed.state_dict()
     next_batch = packed.next_batch()
     packed_resumed = PackedTokenBatchStream(
-        packed_path, token_count=50, batch_size=2, sequence_length=8, seed=31,
+        packed_path,
+        token_count=50,
+        batch_size=2,
+        sequence_length=8,
+        seed=31,
         state=packed_state,
     )
     assert packed_resumed.next_batch() == next_batch
@@ -291,10 +372,13 @@ def test_jsonl_and_packed_streams_resume_at_the_same_next_batch(tmp_path):
 
 def test_token_shards_split_and_config_validation(tmp_path):
     shard = tmp_path / "tokens.jsonl"
-    shard.write_text(json.dumps({"input_ids": [1, 2, 3, 4, 5], "split": "train",
-                                 "doc_id": "doc-a"}) + "\n", encoding="utf-8")
+    shard.write_text(
+        json.dumps({"input_ids": [1, 2, 3, 4, 5], "split": "train", "doc_id": "doc-a"}) + "\n",
+        encoding="utf-8",
+    )
     assert [row["input_ids"] for row in iter_token_shards([shard], max_length=3)] == [
-        [1, 2, 3], [4, 5],
+        [1, 2, 3],
+        [4, 5],
     ]
     assert stable_split("same-doc") == stable_split("same-doc")
     assert stable_split("same-doc") in {"train", "validation", "test"}

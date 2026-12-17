@@ -22,14 +22,22 @@ from initium.data.language.train_workspace_ignition_gate import (
 def _parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--checkpoint", type=Path, required=True,
-                        help="gate-only checkpoint produced by train_workspace_ignition_gate")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        required=True,
+        help="gate-only checkpoint produced by train_workspace_ignition_gate",
+    )
     parser.add_argument("--corpus-manifest", type=Path, required=True)
     parser.add_argument("--tokenizer-path", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--evaluation-rate", type=float, default=0.1,
-                        help="fraction of valid tokens opened for top/random/bottom controls")
+    parser.add_argument(
+        "--evaluation-rate",
+        type=float,
+        default=0.1,
+        help="fraction of valid tokens opened for top/random/bottom controls",
+    )
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--sequence-length", type=int)
     parser.add_argument("--evaluation-batches", type=int, default=32)
@@ -55,7 +63,8 @@ def main():
     if not saved_architecture.get("workspace_ignition", False):
         raise ValueError("checkpoint config does not enable workspace ignition")
     config = _config_from_checkpoint(
-        args.config, payload,
+        args.config,
+        payload,
         rate=float(saved_architecture.get("workspace_ignition_rate", 0.1)),
         ignition_lambda=float(saved_architecture.get("workspace_ignition_lambda", 0.1)),
         sequence_length=args.sequence_length,
@@ -74,13 +83,14 @@ def main():
         raise ValueError("tokenizer vocabulary size differs from the checkpoint config")
 
     _, _, validation_stream = _streams(
-        args.corpus_manifest, tokenizer, batch_size=args.batch_size,
-        sequence_length=config.max_sequence_tokens, seed=args.seed,
+        args.corpus_manifest,
+        tokenizer,
+        batch_size=args.batch_size,
+        sequence_length=config.max_sequence_tokens,
+        seed=args.seed,
         single_doc_windows=args.single_doc_windows,
     )
-    validation_rows = [
-        validation_stream.next_batch() for _ in range(args.evaluation_batches)
-    ]
+    validation_rows = [validation_stream.next_batch() for _ in range(args.evaluation_batches)]
     collator = LanguageCollator(tokenizer, max_length=config.max_sequence_tokens)
     device = torch.device(args.device)
     model = LanguageWorldModel(
@@ -93,7 +103,10 @@ def main():
     del payload
 
     controls = _evaluate_workspace_ignition_controls(
-        model, validation_rows, collator, device,
+        model,
+        validation_rows,
+        collator,
+        device,
         evaluation_rate=args.evaluation_rate,
     )
     modes = controls["modes"]
@@ -114,24 +127,21 @@ def main():
                 modes["random_topk"]["text_loss"] - modes["salience_topk"]["text_loss"]
             ),
             "lowest_minus_salience_text_loss": (
-                modes["lowest_salience"]["text_loss"]
-                - modes["salience_topk"]["text_loss"]
+                modes["lowest_salience"]["text_loss"] - modes["salience_topk"]["text_loss"]
             ),
             "always_open_minus_salience_text_loss": (
-                modes["always_open"]["text_loss"]
-                - modes["salience_topk"]["text_loss"]
+                modes["always_open"]["text_loss"] - modes["salience_topk"]["text_loss"]
             ),
             "always_closed_minus_salience_text_loss": (
-                modes["always_closed"]["text_loss"]
-                - modes["salience_topk"]["text_loss"]
+                modes["always_closed"]["text_loss"] - modes["salience_topk"]["text_loss"]
             ),
         },
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
-                           encoding="utf-8")
-    print("workspace ignition fixed-rate evaluation=" + json.dumps(report, sort_keys=True),
-          flush=True)
+    args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(
+        "workspace ignition fixed-rate evaluation=" + json.dumps(report, sort_keys=True), flush=True
+    )
     print(f"wrote {args.output}", flush=True)
 
 

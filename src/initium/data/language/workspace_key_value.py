@@ -24,10 +24,9 @@ def key_value_retrieval_loss(readout, candidate_hidden, batch, *, temperature: f
     batch_indices = torch.arange(readout.shape[0], device=device)
     query = readout[batch_indices, query_positions].float()
     values = candidate_hidden[batch_indices[:, None], value_positions].detach().float()
-    logits = (
-        F.normalize(query, dim=-1).unsqueeze(1)
-        * F.normalize(values, dim=-1)
-    ).sum(-1) / float(temperature)
+    logits = (F.normalize(query, dim=-1).unsqueeze(1) * F.normalize(values, dim=-1)).sum(
+        -1
+    ) / float(temperature)
     loss = F.cross_entropy(logits, target_indices)
     accuracy = (logits.argmax(-1) == target_indices).float().mean()
     return loss, accuracy, logits
@@ -52,15 +51,11 @@ def candidate_answer_metrics(logits, batch):
     target_indices = batch["target_indices"].to(device)
     input_ids = batch["input_ids"].to(device)
     candidate_token_ids = input_ids[batch_indices[:, None], value_positions]
-    candidate_logits = logits[
-        batch_indices, answer_positions - 1
-    ].gather(1, candidate_token_ids)
+    candidate_logits = logits[batch_indices, answer_positions - 1].gather(1, candidate_token_ids)
     loss = F.cross_entropy(candidate_logits.float(), target_indices)
     accuracy = (candidate_logits.argmax(-1) == target_indices).float().mean()
     target_logits = candidate_logits.gather(1, target_indices[:, None]).squeeze(1)
-    competitors = candidate_logits.scatter(
-        1, target_indices[:, None], float("-inf")
-    ).amax(-1)
+    competitors = candidate_logits.scatter(1, target_indices[:, None], float("-inf")).amax(-1)
     margin = (target_logits - competitors).mean()
     return loss, accuracy, margin
 

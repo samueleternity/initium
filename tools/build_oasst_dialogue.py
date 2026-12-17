@@ -11,8 +11,8 @@ Example:
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 import json
+from collections import defaultdict
 from pathlib import Path
 
 
@@ -48,8 +48,13 @@ def _conversation_rows(rows: list[dict], split: str, language: str):
         if not descendants:
             if node.get("role") != "assistant":
                 return
-            turns = [{"role": "user" if item["role"] == "prompter" else "assistant",
-                      "content": str(item["text"]).strip()} for item in next_path]
+            turns = [
+                {
+                    "role": "user" if item["role"] == "prompter" else "assistant",
+                    "content": str(item["text"]).strip(),
+                }
+                for item in next_path
+            ]
             if not any(turn["role"] == "assistant" for turn in turns):
                 return
             leaf_id = node["message_id"]
@@ -98,8 +103,17 @@ def build(output: Path, *, dataset_name: str, language: str):
                 counts[split] += 1
     if not counts["train"] or not counts["validation"]:
         raise RuntimeError(f"conversion produced an empty split: {counts}")
-    print(json.dumps({"output": str(output), "language": language,
-                      "conversations": counts, "license": "Apache-2.0"}, indent=2))
+    print(
+        json.dumps(
+            {
+                "output": str(output),
+                "language": language,
+                "conversations": counts,
+                "license": "Apache-2.0",
+            },
+            indent=2,
+        )
+    )
 
 
 def main():

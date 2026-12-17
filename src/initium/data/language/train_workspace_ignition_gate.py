@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import fields, replace
 import json
 import math
-from pathlib import Path
 import random
 import time
+from dataclasses import fields
+from pathlib import Path
 
 import torch
 
@@ -46,28 +46,41 @@ def _arguments():
     return parser.parse_args()
 
 
-def _config_from_checkpoint(config_path: Path, payload: dict, *, rate: float,
-                            ignition_lambda: float, sequence_length: int | None):
+def _config_from_checkpoint(
+    config_path: Path,
+    payload: dict,
+    *,
+    rate: float,
+    ignition_lambda: float,
+    sequence_length: int | None,
+):
     """Use checkpoint architecture/size, allowing only the new gate to be added."""
     base = LanguageRunConfig.load(config_path)
     saved = payload.get("config", {})
     architecture_values = dict(base.architecture.__dict__)
     architecture_values.update(saved.get("architecture", {}))
     for name in (
-        "neuromod_combine", "neuromod_groups", "modulation_targets", "modulation_blocks",
-        "workspace_moe_broadcast_blocks", "workspace_broadcast_blocks",
+        "neuromod_combine",
+        "neuromod_groups",
+        "modulation_targets",
+        "modulation_blocks",
+        "workspace_moe_broadcast_blocks",
+        "workspace_broadcast_blocks",
         "workspace_competition_blocks",
     ):
         if name in architecture_values:
             architecture_values[name] = tuple(architecture_values[name])
-    architecture_values.update({
-        "workspace_ignition": True,
-        "workspace_ignition_rate": rate,
-        "workspace_ignition_lambda": ignition_lambda,
-    })
+    architecture_values.update(
+        {
+            "workspace_ignition": True,
+            "workspace_ignition_rate": rate,
+            "workspace_ignition_lambda": ignition_lambda,
+        }
+    )
     architecture = ArchitectureConfig(**architecture_values)
     allowed = {item.name for item in fields(LanguageRunConfig)} - {
-        "architecture", "loss_weights",
+        "architecture",
+        "loss_weights",
     }
     values = {key: getattr(base, key) for key in allowed}
     values.update({key: saved[key] for key in allowed if key in saved})
@@ -97,10 +110,7 @@ def _load_baseline_into_gate_model(model, payload):
     unexpected = saved_keys - current_keys
     if unexpected:
         raise ValueError(f"baseline has unexpected model parameters: {sorted(unexpected)[:8]}")
-    mismatches = [
-        key for key in saved_keys
-        if tuple(saved[key].shape) != tuple(current[key].shape)
-    ]
+    mismatches = [key for key in saved_keys if tuple(saved[key].shape) != tuple(current[key].shape)]
     if mismatches:
         raise ValueError(f"baseline model parameter shapes differ: {mismatches[:8]}")
     result = model.load_state_dict(saved, strict=False)
@@ -108,8 +118,15 @@ def _load_baseline_into_gate_model(model, payload):
         raise ValueError("baseline weights did not load with only Ws left initialized")
 
 
-def _streams(manifest_path: Path, tokenizer, *, batch_size: int, sequence_length: int,
-             seed: int, single_doc_windows: bool):
+def _streams(
+    manifest_path: Path,
+    tokenizer,
+    *,
+    batch_size: int,
+    sequence_length: int,
+    seed: int,
+    single_doc_windows: bool,
+):
     manifest_path = manifest_path.resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     root = manifest_path.parent
@@ -124,8 +141,12 @@ def _streams(manifest_path: Path, tokenizer, *, batch_size: int, sequence_length
             if split not in paths or count_key not in counts:
                 raise ValueError(f"corpus manifest has no packed {split} split")
             return PackedTokenBatchStream(
-                root / paths[split], token_count=counts[count_key], batch_size=batch_size,
-                sequence_length=sequence_length, seed=split_seed, eos_id=eos_id,
+                root / paths[split],
+                token_count=counts[count_key],
+                batch_size=batch_size,
+                sequence_length=sequence_length,
+                seed=split_seed,
+                eos_id=eos_id,
             )
         if token_format == "jsonl":
             shards = [root / path for path in manifest.get("shards", {}).get(split, [])]
@@ -149,9 +170,11 @@ def _evaluate_mode(model, rows_by_batch, collator, device, mode: str):
             for rows in rows_by_batch:
                 batch = collator.text(rows)
                 hidden, _ = model.encode(batch["input_ids"].to(device))
-                losses.append(float(chunked_lm_loss(
-                    hidden, model.output_weight(), batch["labels"].to(device)
-                )))
+                losses.append(
+                    float(
+                        chunked_lm_loss(hidden, model.output_weight(), batch["labels"].to(device))
+                    )
+                )
                 diagnostics.append(_module_diagnostics(workspace.last_diag))
     finally:
         workspace.ignition_eval_mode = prior_mode
@@ -168,19 +191,33 @@ def _evaluate_mode(model, rows_by_batch, collator, device, mode: str):
     }
 
 
-def _save_snapshot(path: Path, model, optimizer, step: int, config, tokenizer_path: Path,
-                   metadata: dict):
+def _save_snapshot(
+    path: Path, model, optimizer, step: int, config, tokenizer_path: Path, metadata: dict
+):
     save_checkpoint(
-        path, model=model, optimizer=optimizer, step=step,
-        config=config.to_dict(), tokenizer_path=tokenizer_path, data_state={},
+        path,
+        model=model,
+        optimizer=optimizer,
+        step=step,
+        config=config.to_dict(),
+        tokenizer_path=tokenizer_path,
+        data_state={},
         extra_state={"ignition_gate_only": True, "gate_metadata": metadata},
     )
 
 
 def main():
     args = _arguments()
-    if min(args.steps, args.batch_size, args.evaluation_batches,
-           args.log_every, args.checkpoint_every) < 1:
+    if (
+        min(
+            args.steps,
+            args.batch_size,
+            args.evaluation_batches,
+            args.log_every,
+            args.checkpoint_every,
+        )
+        < 1
+    ):
         raise SystemExit("steps, batch size, evaluation batches, and intervals must be positive")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
         raise SystemExit("learning rate must be finite and positive")
@@ -202,8 +239,11 @@ def main():
         )
 
     config = _config_from_checkpoint(
-        args.config, payload, rate=args.ignition_rate,
-        ignition_lambda=args.ignition_lambda, sequence_length=args.sequence_length,
+        args.config,
+        payload,
+        rate=args.ignition_rate,
+        ignition_lambda=args.ignition_lambda,
+        sequence_length=args.sequence_length,
     )
     tokenizer_path = args.tokenizer_path or Path(config.tokenizer_path)
     if not tokenizer_path.is_absolute():
@@ -220,15 +260,19 @@ def main():
         )
     sequence_length = config.max_sequence_tokens
     manifest, train_stream, validation_stream = _streams(
-        args.corpus_manifest, tokenizer, batch_size=args.batch_size,
-        sequence_length=sequence_length, seed=args.seed,
+        args.corpus_manifest,
+        tokenizer,
+        batch_size=args.batch_size,
+        sequence_length=sequence_length,
+        seed=args.seed,
         single_doc_windows=args.single_doc_windows,
     )
     collator = LanguageCollator(tokenizer, max_length=sequence_length)
     validation_rows = [validation_stream.next_batch() for _ in range(args.evaluation_batches)]
 
     model = LanguageWorldModel(
-        config.vocab_size, hidden_size=config.hidden_size,
+        config.vocab_size,
+        hidden_size=config.hidden_size,
         architecture=config.architecture,
         pad_token_id=tokenizer.token_to_id("<pad>"),
     ).to(device=device, dtype=torch.float32)
@@ -260,20 +304,21 @@ def main():
         "learning_rate": args.learning_rate,
         "ignition_rate": args.ignition_rate,
         "ignition_lambda": args.ignition_lambda,
-        "trainable_parameters": ["backbone.parallel_workspace.Ws.weight",
-                                  "backbone.parallel_workspace.Ws.bias"],
+        "trainable_parameters": [
+            "backbone.parallel_workspace.Ws.weight",
+            "backbone.parallel_workspace.Ws.bias",
+        ],
         "seed": args.seed,
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.output_dir / "training.jsonl"
     log_path.write_text("", encoding="utf-8")
-    _save_snapshot(args.output_dir / "latest.pt", model, optimizer, 0,
-                   config, tokenizer_path, metadata)
+    _save_snapshot(
+        args.output_dir / "latest.pt", model, optimizer, 0, config, tokenizer_path, metadata
+    )
 
     # Forced-open ignition is functionally the baseline's ungated workspace path.
-    baseline_reference = _evaluate_mode(
-        model, validation_rows, collator, device, "always_open"
-    )
+    baseline_reference = _evaluate_mode(model, validation_rows, collator, device, "always_open")
     started = time.perf_counter()
     model.train()
     for step in range(1, args.steps + 1):
@@ -312,12 +357,17 @@ def main():
                 flush=True,
             )
         if step % args.checkpoint_every == 0 or step == args.steps:
-            _save_snapshot(args.output_dir / "latest.pt", model, optimizer, step,
-                           config, tokenizer_path, metadata)
+            _save_snapshot(
+                args.output_dir / "latest.pt",
+                model,
+                optimizer,
+                step,
+                config,
+                tokenizer_path,
+                metadata,
+            )
 
-    controls = _evaluate_workspace_ignition_controls(
-        model, validation_rows, collator, device
-    )
+    controls = _evaluate_workspace_ignition_controls(model, validation_rows, collator, device)
     controlled_modes = controls["modes"]
     report = {
         "step": args.steps,
@@ -326,8 +376,7 @@ def main():
         "ignition_controls": controls,
         "comparisons": {
             "always_open_minus_baseline_reference": (
-                controlled_modes["always_open"]["text_loss"]
-                - baseline_reference["text_loss"]
+                controlled_modes["always_open"]["text_loss"] - baseline_reference["text_loss"]
             ),
             "random_topk_minus_salience_topk": (
                 controlled_modes["random_topk"]["text_loss"]

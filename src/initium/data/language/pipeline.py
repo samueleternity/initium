@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import random
 
-
 OBJECTIVES = ("text", "same_state", "transition", "logic", "dialogue", "workspace_kv")
 
 

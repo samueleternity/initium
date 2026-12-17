@@ -55,10 +55,12 @@ class ModulationHead(nn.Module):
         self.meta_responsiveness = bool(meta_responsiveness)
         self.responsiveness_max_log_gain = float(responsiveness_max_log_gain)
         self.responsiveness_lambda = float(responsiveness_lambda)
-        if (not math.isfinite(self.responsiveness_max_log_gain)
-                or self.responsiveness_max_log_gain <= 0
-                or not math.isfinite(self.responsiveness_lambda)
-                or self.responsiveness_lambda < 0):
+        if (
+            not math.isfinite(self.responsiveness_max_log_gain)
+            or self.responsiveness_max_log_gain <= 0
+            or not math.isfinite(self.responsiveness_lambda)
+            or self.responsiveness_lambda < 0
+        ):
             raise ValueError("responsiveness gain must be positive and its penalty nonnegative")
         self.alpha_scale = 1.0  # warmup multiplier, set by the trainer
         self.dims = {"dt": d_inner, "a": 1, "B": d_state, "C": d_state, "D": d_inner}
@@ -166,28 +168,24 @@ class ModulationHead(nn.Module):
                 with torch.no_grad():
                     rho_position = rho.detach().squeeze(-1)
                     log_rho_position = log_rho.detach().squeeze(-1)
-                    diag["responsiveness_rms"] = (
-                        (rho_position.square() * m2).sum() / denom
-                    ).sqrt()
+                    diag["responsiveness_rms"] = ((rho_position.square() * m2).sum() / denom).sqrt()
                     diag["responsiveness_log_gain_rms"] = (
                         (log_rho_position.square() * m2).sum() / denom
                     ).sqrt()
                     diag["responsiveness_saturation"] = (
-                        (log_rho_position.abs().gt(
-                            0.9 * self.responsiveness_max_log_gain
-                        ).float() * m2).sum() / denom
-                    )
-                    diag["responsiveness_mean"] = (
-                        (rho_position * m2).sum() / denom
-                    )
+                        log_rho_position.abs().gt(0.9 * self.responsiveness_max_log_gain).float()
+                        * m2
+                    ).sum() / denom
+                    diag["responsiveness_mean"] = (rho_position * m2).sum() / denom
                     diag["responsiveness_max"] = rho_position.masked_fill(
                         m2 == 0, float("-inf")
                     ).max()
             if self.training:
-                self._aux = reg if (
-                    self.lam > 0 or self.temporal_lam > 0
-                    or self.responsiveness_lambda > 0
-                ) else None
+                self._aux = (
+                    reg
+                    if (self.lam > 0 or self.temporal_lam > 0 or self.responsiveness_lambda > 0)
+                    else None
+                )
                 self.last_diagnostics = diag
             return result
 

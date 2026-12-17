@@ -9,21 +9,21 @@ readouts permuted across examples. The language model and workspace stay frozen.
 from __future__ import annotations
 
 import argparse
-from dataclasses import fields
 import json
 import math
+from dataclasses import fields
 from pathlib import Path
 
 import torch
-from torch import nn
 import torch.nn.functional as F
+from torch import nn
 
 from initium.data.language.batch_stream import JsonlBatchStream
 from initium.data.language.checkpoint import file_sha256
+from initium.data.language.collators import LanguageCollator
 from initium.data.language.config import ArchitectureConfig, LanguageRunConfig, LossWeights
 from initium.data.language.model import LanguageWorldModel
 from initium.data.language.tokenizer import load_tokenizer
-from initium.data.language.collators import LanguageCollator
 from initium.data.language.workspace_key_value import key_value_retrieval_loss
 
 
@@ -64,14 +64,19 @@ def _checkpoint_model(checkpoint_path: Path, tokenizer_path: Path, device: torch
 
     architecture_raw = dict(raw.get("architecture", {}))
     for name in (
-        "neuromod_combine", "neuromod_groups", "modulation_targets", "modulation_blocks",
-        "workspace_moe_broadcast_blocks", "workspace_broadcast_blocks",
+        "neuromod_combine",
+        "neuromod_groups",
+        "modulation_targets",
+        "modulation_blocks",
+        "workspace_moe_broadcast_blocks",
+        "workspace_broadcast_blocks",
     ):
         if name in architecture_raw:
             architecture_raw[name] = tuple(architecture_raw[name])
     architecture = ArchitectureConfig(**architecture_raw)
     root_names = {
-        field.name for field in fields(LanguageRunConfig)
+        field.name
+        for field in fields(LanguageRunConfig)
         if field.name not in {"architecture", "loss_weights"}
     }
     root_values = {name: raw[name] for name in root_names if name in raw}
@@ -102,8 +107,11 @@ def _features(model, collator, rows, device, *, include_lm_logits: bool = False)
     with torch.no_grad():
         hidden, _ = model.encode(ids)
         workspace = getattr(model.backbone, "parallel_workspace", None)
-        if (workspace is None or workspace.last_retrieval_hidden is None
-                or workspace.last_retrieval_readout is None):
+        if (
+            workspace is None
+            or workspace.last_retrieval_hidden is None
+            or workspace.last_retrieval_readout is None
+        ):
             raise RuntimeError("checkpoint did not expose query and workspace readout features")
         query_hidden = workspace.last_retrieval_hidden
         full_readout = workspace.last_retrieval_readout
@@ -115,9 +123,7 @@ def _features(model, collator, rows, device, *, include_lm_logits: bool = False)
         answer_ids = batch["answer_token_ids"].to(device)
         query_state = query_hidden[batch_indices, query_positions].detach()
         readout = full_readout[batch_indices, query_positions].detach()
-        contextual_candidates = query_hidden[
-            batch_indices[:, None], value_positions
-        ].detach()
+        contextual_candidates = query_hidden[batch_indices[:, None], value_positions].detach()
         token_candidates = model.output_weight()[candidate_ids].detach()
         target_indices = batch["target_indices"].to(device)
         answer_context = hidden[batch_indices, answer_positions - 1]
@@ -141,9 +147,9 @@ def _features(model, collator, rows, device, *, include_lm_logits: bool = False)
         "candidate_ids": candidate_ids.detach(),
         "answer_token_ids": answer_ids.detach(),
         "lm_answer_prediction": lm_answer_prediction.detach(),
-        "lm_candidate_prediction": candidate_ids.gather(
-            1, lm_candidate_prediction[:, None]
-        ).squeeze(1).detach(),
+        "lm_candidate_prediction": candidate_ids.gather(1, lm_candidate_prediction[:, None])
+        .squeeze(1)
+        .detach(),
         "target": target_indices,
         "candidate_count": int(candidate_ids.shape[1]),
         "retrieval_loss": retrieval_loss.detach(),
@@ -179,12 +185,8 @@ def _finish(totals):
     }
 
 
-def _probe_metrics(probes, feature_batches, *, permute_readout: bool,
-                   zero_readout: bool):
-    sums = {
-        name: {"count": 0, "loss_sum": 0.0, "correct": 0, "margin_sum": 0.0}
-        for name in probes
-    }
+def _probe_metrics(probes, feature_batches, *, permute_readout: bool, zero_readout: bool):
+    sums = {name: {"count": 0, "loss_sum": 0.0, "correct": 0, "margin_sum": 0.0} for name in probes}
     for features in feature_batches:
         readout = features["readout"]
         if zero_readout:
@@ -206,8 +208,12 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--tokenizer-path", type=Path, required=True)
     parser.add_argument("--workspace-kv-data-dir", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True,
-                        help="JSON report path; a sibling .pt file stores probe weights")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="JSON report path; a sibling .pt file stores probe weights",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--train-steps", type=int, default=2000)
@@ -238,13 +244,13 @@ def main():
     collator = LanguageCollator(tokenizer, max_length=config.max_sequence_tokens)
 
     hidden_size = config.hidden_size
-    probes = nn.ModuleDict({
-        f"{candidate}__{query}": DecoderProbe(
-            hidden_size, use_query=query == "query_readout"
-        )
-        for candidate in ("token_embedding", "contextual_hidden")
-        for query in ("readout_only", "query_readout")
-    }).to(device)
+    probes = nn.ModuleDict(
+        {
+            f"{candidate}__{query}": DecoderProbe(hidden_size, use_query=query == "query_readout")
+            for candidate in ("token_embedding", "contextual_hidden")
+            for query in ("readout_only", "query_readout")
+        }
+    ).to(device)
     optimizer = torch.optim.AdamW(probes.parameters(), lr=args.learning_rate)
     train_stream = JsonlBatchStream(
         [args.workspace_kv_data_dir / "train.jsonl.gz"],
@@ -266,8 +272,10 @@ def main():
         (total_loss / len(probes)).backward()
         optimizer.step()
         if step == 1 or step % 100 == 0 or step == args.train_steps:
-            print(f"probe_step={step} mean_loss={float(total_loss.detach()) / len(probes):.5f}",
-                  flush=True)
+            print(
+                f"probe_step={step} mean_loss={float(total_loss.detach()) / len(probes):.5f}",
+                flush=True,
+            )
 
     eval_stream = JsonlBatchStream(
         [args.workspace_kv_data_dir / "test.jsonl.gz"],
@@ -286,12 +294,15 @@ def main():
     probes.eval()
     with torch.no_grad():
         conditions = {
-            "full": _probe_metrics(probes, feature_batches, permute_readout=False,
-                                   zero_readout=False),
-            "zero_readout": _probe_metrics(probes, feature_batches, permute_readout=False,
-                                            zero_readout=True),
-            "permuted_readout": _probe_metrics(probes, feature_batches, permute_readout=True,
-                                               zero_readout=False),
+            "full": _probe_metrics(
+                probes, feature_batches, permute_readout=False, zero_readout=False
+            ),
+            "zero_readout": _probe_metrics(
+                probes, feature_batches, permute_readout=False, zero_readout=True
+            ),
+            "permuted_readout": _probe_metrics(
+                probes, feature_batches, permute_readout=True, zero_readout=False
+            ),
         }
     retrieval_totals = {
         "full": {"count": 0, "loss_sum": 0.0, "correct": 0},
@@ -341,8 +352,9 @@ def main():
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    torch.save({name: probe.state_dict() for name, probe in probes.items()},
-               args.output.with_suffix(".pt"))
+    torch.save(
+        {name: probe.state_dict() for name, probe in probes.items()}, args.output.with_suffix(".pt")
+    )
     print(json.dumps(report, indent=2), flush=True)
 
 

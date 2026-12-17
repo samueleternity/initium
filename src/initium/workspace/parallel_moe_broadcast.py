@@ -48,7 +48,7 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
         self.write_topk = int(write_topk)
         if not 0 <= self.write_topk <= self.num_slots:
             raise ValueError("parallel MoE workspace write_topk must be in [0,num_slots]")
-        self.scale = key_dim ** -0.5
+        self.scale = key_dim**-0.5
 
         self.slot_keys = nn.Parameter(torch.randn(num_slots, key_dim))
         self.read_keys = nn.Parameter(torch.randn(num_slots, key_dim))
@@ -64,7 +64,8 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
         nn.init.normal_(self.output.weight, std=0.02)
 
         self.register_buffer(
-            "_scan_tril_mask", torch.ones(chunk, chunk, dtype=torch.bool).tril(),
+            "_scan_tril_mask",
+            torch.ones(chunk, chunk, dtype=torch.bool).tril(),
             persistent=False,
         )
         self.diagnostics_enabled = bool(diagnostics_enabled)
@@ -122,12 +123,8 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
                 # Apply competition after route-weighted expert aggregation so
                 # each token writes to at most K total slots, not K per expert.
                 top_values, top_indices = slot_weights.topk(self.write_topk, dim=-1)
-                slot_weights = torch.zeros_like(slot_weights).scatter(
-                    -1, top_indices, top_values
-                )
-                slot_weights = slot_weights / slot_weights.sum(
-                    dim=-1, keepdim=True
-                ).clamp_min(1e-8)
+                slot_weights = torch.zeros_like(slot_weights).scatter(-1, top_indices, top_values)
+                slot_weights = slot_weights / slot_weights.sum(dim=-1, keepdim=True).clamp_min(1e-8)
             update = torch.sigmoid(self.write_gate(pooled)) * slot_weights * route_mass
             update = update.clamp(max=0.05)
             write_values = self.write_value(pooled)
@@ -140,9 +137,7 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
                 self._scan_tril_mask,
             )
             next_state = memory_sequence[:, -1]
-            prior_sequence = torch.cat(
-                (state.float().unsqueeze(1), memory_sequence[:, :-1]), dim=1
-            )
+            prior_sequence = torch.cat((state.float().unsqueeze(1), memory_sequence[:, :-1]), dim=1)
             read_state = (
                 prior_sequence.roll(1, dims=0)
                 if shuffle_readback_across_batch and batch > 1
@@ -154,19 +149,20 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
             read_queries = self.read_query(specialists)
             read_scores = torch.einsum("btkd,sd->btks", read_queries, self.read_keys) * self.scale
             read_weights = read_scores.softmax(dim=-1)
-            projected_values = self.read_value(torch.nn.functional.layer_norm(read_state, (self.d_model,)))
+            projected_values = self.read_value(
+                torch.nn.functional.layer_norm(read_state, (self.d_model,))
+            )
             readback = torch.einsum("btks,btsd->btkd", read_weights, projected_values)
             if bypass_broadcast:
                 routed_output = (specialists * weights.unsqueeze(-1)).sum(dim=2)
             else:
                 # Preserve the selected specialist residual and add the shared
                 # workspace message through a separately learned output path.
-                routed_output = (
-                    (specialists * weights.unsqueeze(-1)).sum(dim=2)
-                    + torch.sigmoid(self.read_gate)
-                    * self.output((readback * weights.unsqueeze(-1)).sum(dim=2))
-                    * (specialists * weights.unsqueeze(-1)).sum(dim=2).detach().square().mean(-1, keepdim=True).sqrt()
-                )
+                routed_output = (specialists * weights.unsqueeze(-1)).sum(dim=2) + torch.sigmoid(
+                    self.read_gate
+                ) * self.output((readback * weights.unsqueeze(-1)).sum(dim=2)) * (
+                    specialists * weights.unsqueeze(-1)
+                ).sum(dim=2).detach().square().mean(-1, keepdim=True).sqrt()
 
             if self.diagnostics_enabled:
                 with torch.no_grad():
@@ -177,17 +173,23 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
                     hard_write_usage = torch.nn.functional.one_hot(
                         slot_weights.detach().argmax(dim=-1), self.num_slots
                     ).float()
-                    hard_write_usage = (
-                        hard_write_usage * route_mass.detach()
-                    ).sum(dim=(0, 1))
+                    hard_write_usage = (hard_write_usage * route_mass.detach()).sum(dim=(0, 1))
                     hard_write_usage = hard_write_usage / hard_write_usage.sum().clamp_min(1e-8)
                     slot_rms = memory_sequence.detach().square().mean().sqrt()
                     specialist_rms = specialists.detach().square().mean().sqrt()
                     broadcast_rms = (
-                        torch.sigmoid(self.read_gate.detach())
-                        * self.output((readback * weights.unsqueeze(-1)).sum(dim=2)).detach()
-                    ).square().mean().sqrt()
-                    entropy = lambda p: -(p * p.clamp_min(1e-8).log()).sum(-1)
+                        (
+                            torch.sigmoid(self.read_gate.detach())
+                            * self.output((readback * weights.unsqueeze(-1)).sum(dim=2)).detach()
+                        )
+                        .square()
+                        .mean()
+                        .sqrt()
+                    )
+                    def entropy(probabilities):
+                        return -(
+                            probabilities * probabilities.clamp_min(1e-8).log()
+                        ).sum(-1)
                     self._last_diag = {
                         "write_mass": route_mass.detach().mean(),
                         "active_write_frac": (route_mass.detach().squeeze(-1) > 0).float().mean(),

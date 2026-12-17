@@ -8,11 +8,11 @@ task-specific losses worsen when each dynamically discovered layer is bypassed.
 from __future__ import annotations
 
 import argparse
-from dataclasses import fields
 import json
-from pathlib import Path
 import re
 import warnings
+from dataclasses import fields
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -29,15 +29,30 @@ from initium.data.language.train import _forward_loss
 
 def _arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, required=True,
-                        help="checkpoint file or directory of language checkpoint files")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        required=True,
+        help="checkpoint file or directory of language checkpoint files",
+    )
     parser.add_argument("--tokenizer-path", type=Path)
-    parser.add_argument("--corpus-manifest", type=Path,
-                        help="text validation source; manifest token format may be JSONL or packed")
-    parser.add_argument("--config", "--validation-config", dest="validation_config", type=Path,
-                        help="fallback resolved run config for legacy checkpoints without config")
-    parser.add_argument("--world-data-dir", type=Path,
-                        help="directory containing validation-split transitions.jsonl and logic.jsonl")
+    parser.add_argument(
+        "--corpus-manifest",
+        type=Path,
+        help="text validation source; manifest token format may be JSONL or packed",
+    )
+    parser.add_argument(
+        "--config",
+        "--validation-config",
+        dest="validation_config",
+        type=Path,
+        help="fallback resolved run config for legacy checkpoints without config",
+    )
+    parser.add_argument(
+        "--world-data-dir",
+        type=Path,
+        help="directory containing validation-split transitions.jsonl and logic.jsonl",
+    )
     parser.add_argument("--dialogue-jsonl", type=Path, nargs="+")
     parser.add_argument("--dialogue-validation-jsonl", dest="dialogue_jsonl_legacy", type=Path)
     parser.add_argument("--logic-validation-jsonl", type=Path)
@@ -48,8 +63,9 @@ def _arguments():
     parser.add_argument("--sequence-length", type=int)
     parser.add_argument("--batches", type=int, default=32)
     parser.add_argument("--seed", type=int, default=2701)
-    parser.add_argument("--max-layers", type=int,
-                        help="optional cap for quick runs; default evaluates every layer")
+    parser.add_argument(
+        "--max-layers", type=int, help="optional cap for quick runs; default evaluates every layer"
+    )
     parser.add_argument("--probe-epochs", type=int, default=80)
     parser.add_argument("--probe-max-examples", type=int, default=2048)
     return parser.parse_args()
@@ -72,10 +88,16 @@ def _config_from_payload(payload, fallback_path):
             raise ValueError("legacy checkpoint has no run config; supply --validation-config")
         return LanguageRunConfig.load(fallback_path), {}
     architecture_raw = dict(raw.get("architecture", {}))
-    for key in ("neuromod_combine", "neuromod_groups", "modulation_targets",
-                "modulation_blocks", "workspace_moe_broadcast_blocks",
-                "workspace_broadcast_blocks", "workspace_competition_blocks",
-                "workspace_feedback_broadcast_blocks"):
+    for key in (
+        "neuromod_combine",
+        "neuromod_groups",
+        "modulation_targets",
+        "modulation_blocks",
+        "workspace_moe_broadcast_blocks",
+        "workspace_broadcast_blocks",
+        "workspace_competition_blocks",
+        "workspace_feedback_broadcast_blocks",
+    ):
         if key in architecture_raw:
             architecture_raw[key] = tuple(architecture_raw[key])
     architecture_fields = {item.name for item in fields(ArchitectureConfig)}
@@ -83,19 +105,23 @@ def _config_from_payload(payload, fallback_path):
     if unknown_architecture:
         warnings.warn(
             f"ignoring legacy config fields unknown to this evaluator: "
-            f"{sorted(unknown_architecture)}", RuntimeWarning,
+            f"{sorted(unknown_architecture)}",
+            RuntimeWarning,
+            stacklevel=2,
         )
         architecture_raw = {
-            key: value for key, value in architecture_raw.items()
-            if key in architecture_fields
+            key: value for key, value in architecture_raw.items() if key in architecture_fields
         }
     if "workspace_intermediate_write_stages" in architecture_raw:
         architecture_raw["workspace_intermediate_write_stages"] = tuple(
             tuple(stage) for stage in architecture_raw["workspace_intermediate_write_stages"]
         )
     architecture = ArchitectureConfig(**architecture_raw)
-    root_names = {item.name for item in fields(LanguageRunConfig)
-                  if item.name not in {"architecture", "loss_weights"}}
+    root_names = {
+        item.name
+        for item in fields(LanguageRunConfig)
+        if item.name not in {"architecture", "loss_weights"}
+    }
     root = {key: value for key, value in raw.items() if key in root_names}
     loss_raw = raw.get("loss_weights", {})
     loss_fields = {item.name for item in fields(LossWeights)}
@@ -122,8 +148,11 @@ def _text_rows(manifest_path, batch_size, sequence_length, seed, batches, eos_id
         if "validation" not in packed or not token_count:
             raise ValueError("corpus manifest lacks packed validation tokens")
         stream = PackedTokenBatchStream(
-            root / packed["validation"], token_count=int(token_count),
-            batch_size=batch_size, sequence_length=sequence_length, seed=seed,
+            root / packed["validation"],
+            token_count=int(token_count),
+            batch_size=batch_size,
+            sequence_length=sequence_length,
+            seed=seed,
             eos_id=eos_id,
         )
     else:
@@ -142,7 +171,12 @@ def _score(model, collator, tokenizer, device, objective, rows):
         with torch.inference_mode():
             for batch_rows in rows:
                 result = _forward_loss(
-                    model, collator, tokenizer, device, objective, batch_rows,
+                    model,
+                    collator,
+                    tokenizer,
+                    device,
+                    objective,
+                    batch_rows,
                     split="validation",
                 )
                 loss = getattr(result, objective)
@@ -153,6 +187,7 @@ def _score(model, collator, tokenizer, device, objective, rows):
                     weight = int(batch["labels"][:, 1:].ne(-100).sum())
                 elif objective == "dialogue":
                     from initium.data.language.train import _make_dialogues
+
                     encoded = _make_dialogues(
                         batch_rows, tokenizer, collator.max_length, split="validation"
                     )
@@ -185,18 +220,22 @@ def _activation_features(model, collator, tokenizer, device, task, rows, *, batc
     captured = [[] for _ in blocks]
     handles = []
     for index, block in enumerate(blocks):
-        handles.append(block.register_forward_hook(
-            lambda _module, _inputs, output, i=index: captured[i].append(
-                output.detach().float().mean(dim=1).cpu()
-            ) if torch.is_tensor(output) and output.ndim == 3 else None
-        ))
+        handles.append(
+            block.register_forward_hook(
+                lambda _module, _inputs, output, i=index: captured[i].append(
+                    output.detach().float().mean(dim=1).cpu()
+                )
+                if torch.is_tensor(output) and output.ndim == 3
+                else None
+            )
+        )
     labels = []
     try:
         with torch.inference_mode():
             if task not in {"logic", "transition", "dialogue", "text"}:
                 return None, None
             for start in range(0, len(rows), max(1, batch_size)):
-                sample = rows[start:start + max(1, batch_size)]
+                sample = rows[start : start + max(1, batch_size)]
                 if task == "logic":
                     batch = collator.logic(sample)
                     model.encode(batch["input_ids"].to(device))
@@ -221,10 +260,19 @@ def _activation_features(model, collator, tokenizer, device, task, rows, *, batc
                     ids = batch["input_ids"]
                     model.encode(ids.to(device))
                     punctuation = set(".,!?;:")
-                    labels.extend(int(any(
-                        any(ch in punctuation for ch in (tokenizer.id_to_token(int(tok)) or ""))
-                        for tok in row if int(tok) >= 0
-                    )) for row in ids)
+                    labels.extend(
+                        int(
+                            any(
+                                any(
+                                    ch in punctuation
+                                    for ch in (tokenizer.id_to_token(int(tok)) or "")
+                                )
+                                for tok in row
+                                if int(tok) >= 0
+                            )
+                        )
+                        for row in ids
+                    )
     finally:
         for handle in handles:
             handle.remove()
@@ -236,15 +284,20 @@ def _activation_features(model, collator, tokenizer, device, task, rows, *, batc
             before = layer_chunks[0::2]
             after = layer_chunks[1::2]
             paired = [
-                (left[:min(left.shape[0], right.shape[0])] +
-                 right[:min(left.shape[0], right.shape[0])]) * 0.5
+                (
+                    left[: min(left.shape[0], right.shape[0])]
+                    + right[: min(left.shape[0], right.shape[0])]
+                )
+                * 0.5
                 for left, right in zip(before, after)
             ]
             features.append(torch.cat(paired, dim=0))
         else:
             features.append(torch.cat(layer_chunks, dim=0))
     if features:
-        count = min([len(labels), *(feature.shape[0] for feature in features if feature is not None)])
+        count = min(
+            [len(labels), *(feature.shape[0] for feature in features if feature is not None)]
+        )
         labels = labels[:count]
         features = [feature[:count] if feature is not None else None for feature in features]
     return features, labels
@@ -261,23 +314,30 @@ def _linear_probe(features, labels, *, epochs, seed):
     raw_classes, y = torch.unique(y, sorted=True, return_inverse=True)
     # Balance the probe panel so majority-class accuracy cannot masquerade
     # as decodability, especially for simple linguistic-form labels.
-    class_indices = [torch.nonzero(y == index, as_tuple=False).flatten()
-                     for index in range(raw_classes.numel())]
+    class_indices = [
+        torch.nonzero(y == index, as_tuple=False).flatten() for index in range(raw_classes.numel())
+    ]
     supported = [indices for indices in class_indices if indices.numel()]
     if len(supported) >= 2:
         balanced_count = min(indices.numel() for indices in supported)
         generator = torch.Generator().manual_seed(seed)
-        selected = torch.cat([
-            indices[torch.randperm(indices.numel(), generator=generator)[:balanced_count]]
-            for indices in supported
-        ])
+        selected = torch.cat(
+            [
+                indices[torch.randperm(indices.numel(), generator=generator)[:balanced_count]]
+                for indices in supported
+            ]
+        )
         selected = selected[torch.randperm(selected.numel(), generator=generator)]
         x, y = x[selected], y[selected]
     classes = raw_classes
     y = torch.searchsorted(classes, y)
     n = x.shape[0]
     if n < 8 or classes.numel() < 2:
-        return {"examples": n, "classes": int(classes.numel()), "status": "insufficient_class_support"}
+        return {
+            "examples": n,
+            "classes": int(classes.numel()),
+            "status": "insufficient_class_support",
+        }
     split = max(1, int(n * 0.8))
     if split >= n:
         split = n - 1
@@ -344,8 +404,10 @@ def _activation_patch_test(model, collator, tokenizer, device, task, rows, layer
     left, right = pair
     original = {}
     with torch.inference_mode():
+
         def capture(_module, _inputs, output):
             original["donor"] = output.detach()
+
         capture_handle = block.register_forward_hook(capture)
         try:
             model.encode(inputs[[left, right]].to(device))
@@ -355,6 +417,7 @@ def _activation_patch_test(model, collator, tokenizer, device, task, rows, layer
         paired_rows = [[rows[left], rows[right]]]
         baseline = _score(model, collator, tokenizer, device, task, paired_rows)
         calls = {"count": 0}
+
         def patch(_module, _inputs, output):
             if task == "transition" and calls["count"] > 0:
                 return output
@@ -363,6 +426,7 @@ def _activation_patch_test(model, collator, tokenizer, device, task, rows, layer
             patched[0] = base_output[1]
             patched[1] = base_output[0]
             return patched
+
         patch_handle = block.register_forward_hook(patch)
         try:
             patched = _score(model, collator, tokenizer, device, task, paired_rows)
@@ -384,22 +448,31 @@ def _run(args, checkpoint_path, output_path):
     config, raw_config = _config_from_payload(payload, args.validation_config)
     checkpoint_step = int(payload.get("step", -1))
     tokenizer_path = args.tokenizer_path or Path(config.tokenizer_path)
-    tokenizer_path = tokenizer_path.resolve() if tokenizer_path.is_absolute() else (
-        Path.cwd() / tokenizer_path
-    ).resolve()
-    if payload.get("tokenizer_sha256") and file_sha256(tokenizer_path) != payload["tokenizer_sha256"]:
+    tokenizer_path = (
+        tokenizer_path.resolve()
+        if tokenizer_path.is_absolute()
+        else (Path.cwd() / tokenizer_path).resolve()
+    )
+    if (
+        payload.get("tokenizer_sha256")
+        and file_sha256(tokenizer_path) != payload["tokenizer_sha256"]
+    ):
         raise ValueError("checkpoint tokenizer hash does not match the selected tokenizer")
     tokenizer = load_tokenizer(tokenizer_path)
     vocab_size = tokenizer.get_vocab_size()
     if vocab_size != config.vocab_size:
-        raise ValueError(f"checkpoint vocab size {config.vocab_size} != tokenizer size {vocab_size}")
+        raise ValueError(
+            f"checkpoint vocab size {config.vocab_size} != tokenizer size {vocab_size}"
+        )
     if args.sequence_length:
         sequence_length = args.sequence_length
     else:
         sequence_length = config.max_sequence_tokens
     device = torch.device(args.device)
     model = LanguageWorldModel(
-        vocab_size, hidden_size=config.hidden_size, architecture=config.architecture,
+        vocab_size,
+        hidden_size=config.hidden_size,
+        architecture=config.architecture,
         pad_token_id=tokenizer.token_to_id("<pad>"),
     ).to(device=device, dtype=torch.float32)
     state_dict = _payload_model_state(payload)
@@ -410,6 +483,7 @@ def _run(args, checkpoint_path, output_path):
             f"missing={incompatible.missing_keys[:8]}, "
             f"unexpected={incompatible.unexpected_keys[:8]}",
             RuntimeWarning,
+            stacklevel=2,
         )
     del payload
     model.eval()
@@ -418,13 +492,16 @@ def _run(args, checkpoint_path, output_path):
     datasets = {}
     if args.corpus_manifest:
         datasets["text"] = _text_rows(
-            args.corpus_manifest, args.batch_size, sequence_length, args.seed,
-            args.batches, tokenizer.token_to_id("</s>"),
+            args.corpus_manifest,
+            args.batch_size,
+            sequence_length,
+            args.seed,
+            args.batches,
+            tokenizer.token_to_id("</s>"),
         )
     if args.world_data_dir:
         world_root = args.world_data_dir.resolve()
-        for name, filename in (("logic", "logic.jsonl"),
-                               ("transition", "transitions.jsonl")):
+        for name, filename in (("logic", "logic.jsonl"), ("transition", "transitions.jsonl")):
             path = world_root / filename
             if path.is_file():
                 datasets[name] = _rows_from_path(
@@ -438,33 +515,38 @@ def _run(args, checkpoint_path, output_path):
             rows
             for path_index, path in enumerate(dialogue_paths)
             for rows in _rows_from_path(
-                path.resolve(), args.batch_size, args.seed + len(datasets) + path_index,
+                path.resolve(),
+                args.batch_size,
+                args.seed + len(datasets) + path_index,
                 max(1, args.batches // len(dialogue_paths)),
             )
-        ][:args.batches]
+        ][: args.batches]
     if not datasets:
         raise ValueError("provide --corpus-manifest and/or task validation JSONL files")
     collator = LanguageCollator(tokenizer, max_length=sequence_length)
     backbone, layers = _layer_modules(model)
     actual_layer_count = len(layers)
     if args.max_layers is not None:
-        layers = layers[:max(0, min(args.max_layers, actual_layer_count))]
+        layers = layers[: max(0, min(args.max_layers, actual_layer_count))]
 
     baselines = {
         task: _score(model, collator, tokenizer, device, task, rows)
         for task, rows in datasets.items()
     }
     probe_rows = {
-        task: [row for batch_rows in rows for row in batch_rows][
-            :args.probe_max_examples
-        ]
+        task: [row for batch_rows in rows for row in batch_rows][: args.probe_max_examples]
         for task, rows in datasets.items()
         if task in {"text", "logic", "transition", "dialogue"}
     }
     probes_by_task = {}
     for task, rows in probe_rows.items():
         features, labels = _activation_features(
-            model, collator, tokenizer, device, task, rows,
+            model,
+            collator,
+            tokenizer,
+            device,
+            task,
+            rows,
             # Keep evaluation batches unchanged; activation capture uses small
             # inference microbatches because retaining Mamba block outputs for
             # all layers can otherwise exhaust GPU memory.
@@ -476,21 +558,25 @@ def _run(args, checkpoint_path, output_path):
             f"layer_{index}": _linear_probe(
                 feature, labels, epochs=args.probe_epochs, seed=args.seed + index
             )
-            for index, feature in enumerate(features) if feature is not None
+            for index, feature in enumerate(features)
+            if feature is not None
         }
     layer_ablation = []
     activation_stats = {}
     for index, layer in enumerate(layers):
         captured = []
-        handle = layer.register_forward_hook(
-            lambda _module, _inputs, output: captured.append(
-                float(output.detach().float().square().mean().sqrt().cpu())
-            ) if torch.is_tensor(output) else None
-        )
+
+        def capture_activation(_module, _inputs, output, records=captured):
+            if torch.is_tensor(output):
+                records.append(float(output.detach().float().square().mean().sqrt().cpu()))
+
+        handle = layer.register_forward_hook(capture_activation)
         record = {"layer": index}
         try:
+
             def bypass(_module, inputs, _output):
                 return inputs[0]
+
             handle.remove()
             handle = layer.register_forward_hook(bypass)
             for task, rows in datasets.items():
@@ -501,28 +587,28 @@ def _run(args, checkpoint_path, output_path):
                 activation_stats[str(index)] = sum(captured) / len(captured)
         finally:
             handle.remove()
-        record["most_sensitive_task"] = max(
-            datasets, key=lambda task: record[f"{task}_loss_delta"]
-        )
+        record["most_sensitive_task"] = max(datasets, key=lambda task: record[f"{task}_loss_delta"])
         layer_ablation.append(record)
 
     activation_patching = {}
     for task in ("logic", "transition"):
         if task in datasets:
             patch_rows = [row for batch_rows in datasets[task] for row in batch_rows][
-                :args.probe_max_examples
+                : args.probe_max_examples
             ]
             for index in range(len(layers)):
-                activation_patching.setdefault(f"layer_{index}", {})[task] = (
-                    _activation_patch_test(
-                        model, collator, tokenizer, device, task, patch_rows, index
-                    )
+                activation_patching.setdefault(f"layer_{index}", {})[task] = _activation_patch_test(
+                    model, collator, tokenizer, device, task, patch_rows, index
                 )
 
     workspace = getattr(model.backbone, "parallel_workspace", None)
     workspace_metrics = {"enabled": workspace is not None}
-    if (workspace is not None and "text" in datasets
-            and not bool(raw_config.get("workspace_null", False))):
+    if (
+        workspace is not None
+        and "text" in datasets
+        and not bool(raw_config.get("workspace_null", False))
+    ):
+
         def measure_workspace():
             diag, occupancy, full_slots, slot_rms = {}, [], [], []
             for rows in datasets["text"]:
@@ -536,28 +622,33 @@ def _run(args, checkpoint_path, output_path):
                 state_chx = state[0] if isinstance(state, tuple) else None
                 slot_states = (
                     state_chx.get("_initium_workspace_state")
-                    if isinstance(state_chx, dict) else None
+                    if isinstance(state_chx, dict)
+                    else None
                 )
                 if slot_states is not None:
                     slot_norm = slot_states.detach().float().square().sum(-1).sqrt()
                     active_slots = slot_norm.gt(1e-4)
-                    occupancy.append(float(
-                        active_slots.float().mean().cpu()
-                    ))
+                    occupancy.append(float(active_slots.float().mean().cpu()))
                     full_slots.append(float(active_slots.all(-1).float().mean().cpu()))
-                    slot_rms.append(float(slot_states.detach().float().square().mean().sqrt().cpu()))
+                    slot_rms.append(
+                        float(slot_states.detach().float().square().mean().sqrt().cpu())
+                    )
             n = max(len(datasets["text"]), 1)
             result = {key: value / n for key, value in diag.items()}
             if occupancy:
                 result["observed_slot_occupancy_fraction"] = sum(occupancy) / len(occupancy)
-                result["examples_with_all_slots_active_fraction"] = sum(full_slots) / len(full_slots)
+                result["examples_with_all_slots_active_fraction"] = sum(full_slots) / len(
+                    full_slots
+                )
                 result["final_slot_state_rms"] = sum(slot_rms) / len(slot_rms)
             return result
 
         selected_writer = measure_workspace()
         workspace_metrics["competition_enabled"] = bool(workspace.competition_blocks)
         workspace_metrics["competition_source_blocks"] = list(workspace.competition_blocks)
-        workspace_metrics["writer_stage_blocks"] = [list(stage) for stage in workspace.intermediate_write_stages]
+        workspace_metrics["writer_stage_blocks"] = [
+            list(stage) for stage in workspace.intermediate_write_stages
+        ]
         workspace_metrics["selected_writer"] = selected_writer
         if workspace.competition_blocks:
             original_competition = workspace._compete_writers
@@ -578,22 +669,21 @@ def _run(args, checkpoint_path, output_path):
                 stage_match = re.search(r"writer_stage_(\d+)_", name)
                 source_count = (
                     len(workspace.intermediate_write_stages[int(stage_match.group(1)) - 1])
-                    if stage_match else len(workspace.competition_blocks)
+                    if stage_match
+                    else len(workspace.competition_blocks)
                 )
                 if source_count < 1:
                     continue
-                if ("writer_competition_source_" in name
-                        and name.endswith("_frequency")):
+                if "writer_competition_source_" in name and name.endswith("_frequency"):
                     uniform_writer_metrics[name] = 1.0 / source_count
                 elif name.endswith("writer_competition_entropy"):
                     uniform_writer_metrics[name] = 1.0 if source_count > 1 else 0.0
                 elif name.endswith("writer_competition_top_probability"):
                     uniform_writer_metrics[name] = 1.0 / source_count
             workspace_metrics["uniform_writer_control"] = uniform_writer_metrics
-            workspace_metrics["competition_minus_uniform_occupancy"] = (
-                selected_writer.get("observed_slot_occupancy_fraction", 0.0)
-                - uniform_writer_metrics.get("observed_slot_occupancy_fraction", 0.0)
-            )
+            workspace_metrics["competition_minus_uniform_occupancy"] = selected_writer.get(
+                "observed_slot_occupancy_fraction", 0.0
+            ) - uniform_writer_metrics.get("observed_slot_occupancy_fraction", 0.0)
     elif workspace is not None:
         workspace_metrics["diagnostic_note"] = (
             "slot fullness needs text validation rows; workspace was nulled or no text panel was supplied"
@@ -621,12 +711,17 @@ def _run(args, checkpoint_path, output_path):
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
-    print(json.dumps({
-        "output": str(output_path.resolve()),
-        "layers": actual_layer_count,
-        "baselines": baselines,
-        "workspace": workspace_metrics,
-    }, indent=2))
+    print(
+        json.dumps(
+            {
+                "output": str(output_path.resolve()),
+                "layers": actual_layer_count,
+                "baselines": baselines,
+                "workspace": workspace_metrics,
+            },
+            indent=2,
+        )
+    )
 
 
 def main():
@@ -634,8 +729,7 @@ def main():
     if min(args.batch_size, args.batches) < 1:
         raise SystemExit("batch size and batches must be positive")
     checkpoints = (
-        sorted(args.checkpoint.glob("*.pt"))
-        if args.checkpoint.is_dir() else [args.checkpoint]
+        sorted(args.checkpoint.glob("*.pt")) if args.checkpoint.is_dir() else [args.checkpoint]
     )
     if not checkpoints:
         raise SystemExit(f"no .pt checkpoints found under {args.checkpoint}")

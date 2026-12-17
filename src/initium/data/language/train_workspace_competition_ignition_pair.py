@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import json
 import math
-from pathlib import Path
 import random
+from dataclasses import replace
+from pathlib import Path
 
 import torch
 
@@ -30,8 +30,12 @@ def _arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--baseline-checkpoint", type=Path, required=True)
-    parser.add_argument("--ignition-checkpoint", type=Path, required=True,
-                        help="gate-only checkpoint whose Ws weights initialize the combined arm")
+    parser.add_argument(
+        "--ignition-checkpoint",
+        type=Path,
+        required=True,
+        help="gate-only checkpoint whose Ws weights initialize the combined arm",
+    )
     parser.add_argument("--corpus-manifest", type=Path, required=True)
     parser.add_argument("--tokenizer-path", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -47,8 +51,12 @@ def _arguments():
     parser.add_argument("--ignition-target-rate", type=float, default=0.75)
     parser.add_argument("--ignition-lambda", type=float, default=0.1)
     parser.add_argument("--evaluation-rate", type=float, default=0.75)
-    parser.add_argument("--evaluation-batches", type=int, default=256,
-                        help="number of fixed validation batches; 256 x batch-size 2 = 512 examples")
+    parser.add_argument(
+        "--evaluation-batches",
+        type=int,
+        default=256,
+        help="number of fixed validation batches; 256 x batch-size 2 = 512 examples",
+    )
     parser.add_argument("--seed", type=int, default=1701)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--checkpoint-every", type=int, default=1_000)
@@ -103,19 +111,36 @@ def _evaluation_loss(model, rows_by_batch, collator, device):
             for rows in rows_by_batch:
                 batch = collator.text(rows)
                 hidden, _ = model.encode(batch["input_ids"].to(device))
-                losses.append(float(chunked_lm_loss(
-                    hidden, model.output_weight(), batch["labels"].to(device)
-                )))
+                losses.append(
+                    float(
+                        chunked_lm_loss(hidden, model.output_weight(), batch["labels"].to(device))
+                    )
+                )
     finally:
         model.train(was_training)
-    return {"text_loss": sum(losses) / max(len(losses), 1),
-            "examples": sum(len(rows) for rows in rows_by_batch)}
+    return {
+        "text_loss": sum(losses) / max(len(losses), 1),
+        "examples": sum(len(rows) for rows in rows_by_batch),
+    }
 
 
-def _train_arm(*, model, trainable, config, rows_stream, collator, device,
-               steps: int, learning_rate: float, seed: int, arm_dir: Path,
-               checkpoint_every: int, log_every: int, tokenizer_path: Path,
-               metadata: dict):
+def _train_arm(
+    *,
+    model,
+    trainable,
+    config,
+    rows_stream,
+    collator,
+    device,
+    steps: int,
+    learning_rate: float,
+    seed: int,
+    arm_dir: Path,
+    checkpoint_every: int,
+    log_every: int,
+    tokenizer_path: Path,
+    metadata: dict,
+):
     _seed(seed)
     for parameter in model.parameters():
         parameter.requires_grad_(False)
@@ -132,8 +157,13 @@ def _train_arm(*, model, trainable, config, rows_stream, collator, device,
 
     def save(step):
         save_checkpoint(
-            arm_dir / "latest.pt", model=model, optimizer=optimizer, step=step,
-            config=config.to_dict(), tokenizer_path=tokenizer_path, data_state={},
+            arm_dir / "latest.pt",
+            model=model,
+            optimizer=optimizer,
+            step=step,
+            config=config.to_dict(),
+            tokenizer_path=tokenizer_path,
+            data_state={},
             extra_state={"frozen_baseline_pair": metadata},
         )
 
@@ -144,9 +174,7 @@ def _train_arm(*, model, trainable, config, rows_stream, collator, device,
         batch = collator.text(rows)
         optimizer.zero_grad(set_to_none=True)
         hidden, _ = model.encode(batch["input_ids"].to(device))
-        language_loss = chunked_lm_loss(
-            hidden, model.output_weight(), batch["labels"].to(device)
-        )
+        language_loss = chunked_lm_loss(hidden, model.output_weight(), batch["labels"].to(device))
         auxiliary = model.pop_modulation_aux_loss()
         auxiliary_loss = auxiliary if auxiliary is not None else language_loss.new_zeros(())
         loss = language_loss + auxiliary_loss
@@ -182,8 +210,17 @@ def _train_arm(*, model, trainable, config, rows_stream, collator, device,
 
 def main():
     args = _arguments()
-    if min(args.steps, args.batch_size, args.sequence_length, args.evaluation_batches,
-           args.log_every, args.checkpoint_every) < 1:
+    if (
+        min(
+            args.steps,
+            args.batch_size,
+            args.sequence_length,
+            args.evaluation_batches,
+            args.log_every,
+            args.checkpoint_every,
+        )
+        < 1
+    ):
         raise SystemExit("steps, batch, sequence, evaluation, and logging values must be positive")
     if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
         raise SystemExit("learning rate must be finite and positive")
@@ -216,8 +253,11 @@ def main():
     ):
         raise ValueError("source baseline must have competition and ignition disabled")
     template = _config_from_checkpoint(
-        args.config, baseline_payload, rate=args.ignition_target_rate,
-        ignition_lambda=args.ignition_lambda, sequence_length=args.sequence_length,
+        args.config,
+        baseline_payload,
+        rate=args.ignition_target_rate,
+        ignition_lambda=args.ignition_lambda,
+        sequence_length=args.sequence_length,
     )
     competition_blocks = tuple(args.competition_blocks)
     if len(set(competition_blocks)) != 2:
@@ -249,8 +289,11 @@ def main():
         raise ValueError("tokenizer vocabulary size differs from the baseline config")
 
     _, _, validation_stream = _streams(
-        args.corpus_manifest, tokenizer, batch_size=args.batch_size,
-        sequence_length=args.sequence_length, seed=args.seed,
+        args.corpus_manifest,
+        tokenizer,
+        batch_size=args.batch_size,
+        sequence_length=args.sequence_length,
+        seed=args.seed,
         single_doc_windows=args.single_doc_windows,
     )
     validation_rows = [validation_stream.next_batch() for _ in range(args.evaluation_batches)]
@@ -300,7 +343,8 @@ def main():
         workspace_ignition=False,
     )
     baseline_model = LanguageWorldModel(
-        template.vocab_size, hidden_size=template.hidden_size,
+        template.vocab_size,
+        hidden_size=template.hidden_size,
         architecture=baseline_arch,
         pad_token_id=tokenizer.token_to_id("<pad>"),
     ).to(device=device, dtype=torch.float32)
@@ -313,7 +357,8 @@ def main():
     # Arm A: freeze the baseline and learn only writer competition parameters.
     _seed(args.seed)
     comp_model = LanguageWorldModel(
-        template.vocab_size, hidden_size=comp_config.hidden_size,
+        template.vocab_size,
+        hidden_size=comp_config.hidden_size,
         architecture=comp_arch,
         pad_token_id=tokenizer.token_to_id("<pad>"),
     ).to(device=device, dtype=torch.float32)
@@ -327,8 +372,11 @@ def main():
         name: named_comp[name].detach().cpu().clone() for name in competition_names
     }
     _, comp_train_stream, _ = _streams(
-        args.corpus_manifest, tokenizer, batch_size=args.batch_size,
-        sequence_length=args.sequence_length, seed=args.seed,
+        args.corpus_manifest,
+        tokenizer,
+        batch_size=args.batch_size,
+        sequence_length=args.sequence_length,
+        seed=args.seed,
         single_doc_windows=args.single_doc_windows,
     )
     arm_metadata = metadata | {"arm": "competition_only"}
@@ -356,7 +404,8 @@ def main():
     # Arm B: same baseline and competition initialization, plus pretrained Ws.
     _seed(args.seed)
     combined_model = LanguageWorldModel(
-        template.vocab_size, hidden_size=combined_config.hidden_size,
+        template.vocab_size,
+        hidden_size=combined_config.hidden_size,
         architecture=combined_arch,
         pad_token_id=tokenizer.token_to_id("<pad>"),
     ).to(device=device, dtype=torch.float32)
@@ -369,12 +418,15 @@ def main():
             named_combined[name].copy_(gate_state[name].to(device=device))
     combined_trainable_names = (*competition_names, *gate_weight_names)
     _, combined_train_stream, _ = _streams(
-        args.corpus_manifest, tokenizer, batch_size=args.batch_size,
-        sequence_length=args.sequence_length, seed=args.seed,
+        args.corpus_manifest,
+        tokenizer,
+        batch_size=args.batch_size,
+        sequence_length=args.sequence_length,
+        seed=args.seed,
         single_doc_windows=args.single_doc_windows,
     )
     combined_metadata = metadata | {"arm": "competition_plus_ignition"}
-    combined_optimizer = _train_arm(
+    _train_arm(
         model=combined_model,
         trainable=[named_combined[name] for name in combined_trainable_names],
         config=combined_config,
@@ -391,7 +443,10 @@ def main():
         metadata=combined_metadata,
     )
     combined_controls = _evaluate_workspace_ignition_controls(
-        combined_model, validation_rows, collator, device,
+        combined_model,
+        validation_rows,
+        collator,
+        device,
         evaluation_rate=args.evaluation_rate,
     )
 
@@ -415,8 +470,7 @@ def main():
                 modes["random_topk"]["text_loss"] - modes["salience_topk"]["text_loss"]
             ),
             "lowest_minus_salience": (
-                modes["lowest_salience"]["text_loss"]
-                - modes["salience_topk"]["text_loss"]
+                modes["lowest_salience"]["text_loss"] - modes["salience_topk"]["text_loss"]
             ),
             "always_open_minus_salience": (
                 modes["always_open"]["text_loss"] - modes["salience_topk"]["text_loss"]
@@ -425,8 +479,7 @@ def main():
     }
     report_path = args.output_dir / "competition_ignition_pair_report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n",
-                           encoding="utf-8")
+    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print("competition/ignition paired report=" + json.dumps(report, sort_keys=True), flush=True)
     print(f"wrote {report_path}", flush=True)
 

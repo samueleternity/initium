@@ -177,28 +177,34 @@ class WorkspaceKVBridge(nn.Module):
                         q_part, k_all, v_all, attn_mask=mask_part
                     )
                     return torch.where(
-                        has_prior_part, result,
+                        has_prior_part,
+                        result,
                         torch.zeros_like(result),
                     )
 
                 if torch.is_grad_enabled() and any(
                     tensor.requires_grad for tensor in (query_chunk, keys, values)
                 ):
-                    reads.append(checkpoint(
-                        attend, query_chunk, keys, values, allowed_chunk, prior_chunk,
-                        use_reentrant=False,
-                    ))
+                    reads.append(
+                        checkpoint(
+                            attend,
+                            query_chunk,
+                            keys,
+                            values,
+                            allowed_chunk,
+                            prior_chunk,
+                            use_reentrant=False,
+                        )
+                    )
                 else:
-                    reads.append(attend(
-                        query_chunk, keys, values, allowed_chunk, prior_chunk
-                    ))
-            read = torch.cat(reads, dim=-2) if reads else query.new_zeros(
-                (*query.shape[:-1], values.shape[-1])
+                    reads.append(attend(query_chunk, keys, values, allowed_chunk, prior_chunk))
+            read = (
+                torch.cat(reads, dim=-2)
+                if reads
+                else query.new_zeros((*query.shape[:-1], values.shape[-1]))
             )
         else:
-            read = F.scaled_dot_product_attention(
-                query, keys, values, attn_mask=safe_allowed
-            )
+            read = F.scaled_dot_product_attention(query, keys, values, attn_mask=safe_allowed)
             read = torch.where(has_prior, read, torch.zeros_like(read))
         read = read.transpose(1, 2).reshape(batch, time, self.heads * self.value_size)
         return self.output(read)

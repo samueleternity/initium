@@ -9,8 +9,12 @@ from torch import nn
 class StateProjection(nn.Module):
     def __init__(self, hidden_size: int, projection_size: int = 256):
         super().__init__()
-        self.net = nn.Sequential(nn.LayerNorm(hidden_size), nn.Linear(hidden_size, projection_size),
-                                 nn.GELU(), nn.Linear(projection_size, projection_size))
+        self.net = nn.Sequential(
+            nn.LayerNorm(hidden_size),
+            nn.Linear(hidden_size, projection_size),
+            nn.GELU(),
+            nn.Linear(projection_size, projection_size),
+        )
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         return self.net(hidden)
@@ -22,8 +26,11 @@ class ActionConditionedPredictor(nn.Module):
     def __init__(self, state_size: int, action_vocab_size: int, action_size: int = 128):
         super().__init__()
         self.action_embedding = nn.Embedding(action_vocab_size, action_size)
-        self.predict = nn.Sequential(nn.Linear(state_size + action_size, state_size * 2),
-                                     nn.GELU(), nn.Linear(state_size * 2, state_size))
+        self.predict = nn.Sequential(
+            nn.Linear(state_size + action_size, state_size * 2),
+            nn.GELU(),
+            nn.Linear(state_size * 2, state_size),
+        )
 
     def forward(self, current_state: torch.Tensor, action_ids: torch.Tensor) -> torch.Tensor:
         action = self.action_embedding(action_ids)
@@ -33,8 +40,12 @@ class ActionConditionedPredictor(nn.Module):
 class LogicHead(nn.Module):
     def __init__(self, hidden_size: int, labels: int = 8):
         super().__init__()
-        self.net = nn.Sequential(nn.LayerNorm(hidden_size), nn.Linear(hidden_size, hidden_size),
-                                 nn.GELU(), nn.Linear(hidden_size, labels))
+        self.net = nn.Sequential(
+            nn.LayerNorm(hidden_size),
+            nn.Linear(hidden_size, hidden_size),
+            nn.GELU(),
+            nn.Linear(hidden_size, labels),
+        )
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         return self.net(hidden)
@@ -66,9 +77,7 @@ class WorkspaceKVAnswerHead(nn.Module):
         query = torch.nn.functional.normalize(
             self.query(torch.cat((answer_state, workspace_readout), dim=-1)), dim=-1
         )
-        candidates = torch.nn.functional.normalize(
-            self.candidate(candidate_embeddings), dim=-1
-        )
+        candidates = torch.nn.functional.normalize(self.candidate(candidate_embeddings), dim=-1)
         scale = self.logit_scale.exp().clamp(max=100.0)
         return torch.einsum("bd,bcd->bc", query, candidates) * scale
 
@@ -76,8 +85,13 @@ class WorkspaceKVAnswerHead(nn.Module):
 class LanguageObjectiveHeads(nn.Module):
     """Auxiliary heads: same-state projector, transition predictor, and logic."""
 
-    def __init__(self, hidden_size: int, action_vocab_size: int, projection_size: int = 256,
-                 logic_labels: int = 8):
+    def __init__(
+        self,
+        hidden_size: int,
+        action_vocab_size: int,
+        projection_size: int = 256,
+        logic_labels: int = 8,
+    ):
         super().__init__()
         self.state = StateProjection(hidden_size, projection_size)
         self.transition = ActionConditionedPredictor(projection_size, action_vocab_size)

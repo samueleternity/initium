@@ -8,10 +8,10 @@ the broad-language pipeline evolves independently.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from typing import Callable, Iterable
+from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -51,8 +51,9 @@ class ExponentialMovingAverage:
         if not 0.0 <= decay < 1.0:
             raise ValueError("EMA decay must be in [0, 1)")
         self.decay = float(decay)
-        self.shadow = {name: value.detach().clone()
-                       for name, value in self._live_tensors(model).items()}
+        self.shadow = {
+            name: value.detach().clone() for name, value in self._live_tensors(model).items()
+        }
 
     @staticmethod
     def _live_tensors(model: nn.Module):
@@ -86,8 +87,9 @@ class ExponentialMovingAverage:
         if state.keys() != self.shadow.keys():
             raise ValueError("saved EMA state does not match the current model")
         self.shadow = {
-            name: value.detach().to(device=self.shadow[name].device,
-                                    dtype=self.shadow[name].dtype).clone()
+            name: value.detach()
+            .to(device=self.shadow[name].device, dtype=self.shadow[name].dtype)
+            .clone()
             for name, value in state.items()
         }
 
@@ -114,19 +116,32 @@ class ExponentialMovingAverage:
 class InterleavedTrainer:
     """Shared optimizer loop with LR modulation, gradient gates, and consolidation."""
 
-    def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer, *,
-                 weights: LossWeights = LossWeights(), grad_clip: float | None = 3.0,
-                 neuromodulator=None, base_lr: float = 3e-4, min_lr: float = 3e-5,
-                 total_steps: int = 130_000, warmup_steps: int = 1_000,
-                 lr_schedule: str = "cosine", lr_decay_steps: int = 10_000,
-                 lr_decay_start_step: int | None = None,
-                 adaptive_clip_factor: float | None = None,
-                 loss_outlier_gating: bool = False, gate_kappa: float = 2.0,
-                 consolidation_lambda: float = 0.1, consolidation_enabled: bool = False,
-                 gradient_gating: bool = False, modulation_alpha_warmup_steps: int = 3000,
-                 workspace_diagnostics_every: int = 0):
+    def __init__(
+        self,
+        model: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        *,
+        weights: LossWeights | None = None,
+        grad_clip: float | None = 3.0,
+        neuromodulator=None,
+        base_lr: float = 3e-4,
+        min_lr: float = 3e-5,
+        total_steps: int = 130_000,
+        warmup_steps: int = 1_000,
+        lr_schedule: str = "cosine",
+        lr_decay_steps: int = 10_000,
+        lr_decay_start_step: int | None = None,
+        adaptive_clip_factor: float | None = None,
+        loss_outlier_gating: bool = False,
+        gate_kappa: float = 2.0,
+        consolidation_lambda: float = 0.1,
+        consolidation_enabled: bool = False,
+        gradient_gating: bool = False,
+        modulation_alpha_warmup_steps: int = 3000,
+        workspace_diagnostics_every: int = 0,
+    ):
         self.model, self.optimizer = model, optimizer
-        self.weights, self.grad_clip = weights, grad_clip
+        self.weights, self.grad_clip = weights or LossWeights(), grad_clip
         self.neuromodulator = neuromodulator
         self.base_lr, self.min_lr = float(base_lr), float(min_lr)
         self.total_steps, self.warmup_steps = int(total_steps), int(warmup_steps)
@@ -137,7 +152,8 @@ class InterleavedTrainer:
         self.lr_schedule = lr_schedule
         self.lr_decay_steps = int(lr_decay_steps)
         self.lr_decay_start_step = (
-            int(lr_decay_start_step) if lr_decay_start_step is not None
+            int(lr_decay_start_step)
+            if lr_decay_start_step is not None
             else max(self.warmup_steps, self.total_steps - self.lr_decay_steps)
         )
         self.adaptive_clip_factor = adaptive_clip_factor
@@ -155,14 +171,24 @@ class InterleavedTrainer:
         self._pending_eval_signals = {}
         self.last_gradient_group_norms: dict[str, torch.Tensor] = {}
         self.last_workspace_parameter_diagnostics: dict[str, dict[str, float | None]] = {}
-        self.consolidation_anchor = ({
-            name: value.detach().float().clone()
-            for name, value in model.named_parameters() if value.requires_grad
-        } if consolidation_enabled else {})
-        self.consolidation_importance = ({
-            name: torch.zeros_like(value, dtype=torch.float32)
-            for name, value in model.named_parameters() if value.requires_grad
-        } if consolidation_enabled else {})
+        self.consolidation_anchor = (
+            {
+                name: value.detach().float().clone()
+                for name, value in model.named_parameters()
+                if value.requires_grad
+            }
+            if consolidation_enabled
+            else {}
+        )
+        self.consolidation_importance = (
+            {
+                name: torch.zeros_like(value, dtype=torch.float32)
+                for name, value in model.named_parameters()
+                if value.requires_grad
+            }
+            if consolidation_enabled
+            else {}
+        )
 
     def _scheduled_lr(self, step: int) -> float:
         if self.warmup_steps and step < self.warmup_steps:
@@ -173,7 +199,9 @@ class InterleavedTrainer:
             progress = min(max(step - self.lr_decay_start_step, 0), self.lr_decay_steps)
             progress /= self.lr_decay_steps
             return self.base_lr + (self.min_lr - self.base_lr) * progress
-        progress = min(max(step - self.warmup_steps, 0), max(self.total_steps - self.warmup_steps, 1))
+        progress = min(
+            max(step - self.warmup_steps, 0), max(self.total_steps - self.warmup_steps, 1)
+        )
         progress /= max(self.total_steps - self.warmup_steps, 1)
         return self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (1 + math.cos(math.pi * progress))
 
@@ -181,8 +209,11 @@ class InterleavedTrainer:
         scale = self.neuromodulator.multipliers() if self.neuromodulator else {}
         base = self._scheduled_lr(step)
         for group in self.optimizer.param_groups:
-            group["lr"] = (base * float(group.get("lr_multiplier", 1.0))
-                           * scale.get(group.get("nm_group", "backbone"), 1.0))
+            group["lr"] = (
+                base
+                * float(group.get("lr_multiplier", 1.0))
+                * scale.get(group.get("nm_group", "backbone"), 1.0)
+            )
         modulation = getattr(getattr(self.model, "backbone", None), "modulation_head", None)
         if modulation is not None:
             modulation.alpha_scale = min(1.0, step / max(1, self.modulation_alpha_warmup_steps))
@@ -198,16 +229,30 @@ class InterleavedTrainer:
             group = self._parameter_group(name)
             factor = multipliers.get(group, 1.0)
             if self.neuromodulator.mode != "consolidation":
-                factor *= self.neuromodulator.r if group == "backbone" else 1.0 / self.neuromodulator.r
-            penalty = penalty + factor * self.consolidation_importance[name].to(parameter.device).mul(
-                (parameter.float() - self.consolidation_anchor[name].to(parameter.device)).square()
-            ).sum()
+                factor *= (
+                    self.neuromodulator.r if group == "backbone" else 1.0 / self.neuromodulator.r
+                )
+            penalty = (
+                penalty
+                + factor
+                * self.consolidation_importance[name]
+                .to(parameter.device)
+                .mul(
+                    (
+                        parameter.float() - self.consolidation_anchor[name].to(parameter.device)
+                    ).square()
+                )
+                .sum()
+            )
         return 0.5 * self.consolidation_lambda * penalty
 
     @staticmethod
     def _parameter_group(name: str) -> str:
-        if (".parallel_workspace." in name or ".workspace_broadcast." in name
-                or ".workspace." in name):
+        if (
+            ".parallel_workspace." in name
+            or ".workspace_broadcast." in name
+            or ".workspace." in name
+        ):
             return "workspace"
         if ".modulation_head." in name:
             return "modulation"
@@ -219,19 +264,22 @@ class InterleavedTrainer:
         """Start a new consolidation interval after a checkpoint/eval boundary."""
         self.consolidation_anchor = {
             name: value.detach().float().clone()
-            for name, value in self.model.named_parameters() if value.requires_grad
+            for name, value in self.model.named_parameters()
+            if value.requires_grad
         }
         for value in self.consolidation_importance.values():
             value.zero_()
 
     def state_dict(self):
-        return {"step_index": self.step_index,
-                "grad_norm_ema": self.grad_norm_ema,
-                "consolidation_anchor": self.consolidation_anchor,
-                "consolidation_importance": self.consolidation_importance,
-                "neuromodulator": self.neuromodulator.state_dict() if self.neuromodulator else None,
-                "pending_lesson_event": self._pending_lesson_event,
-                "pending_eval_signals": self._pending_eval_signals}
+        return {
+            "step_index": self.step_index,
+            "grad_norm_ema": self.grad_norm_ema,
+            "consolidation_anchor": self.consolidation_anchor,
+            "consolidation_importance": self.consolidation_importance,
+            "neuromodulator": self.neuromodulator.state_dict() if self.neuromodulator else None,
+            "pending_lesson_event": self._pending_lesson_event,
+            "pending_eval_signals": self._pending_eval_signals,
+        }
 
     def load_state_dict(self, state):
         self.step_index = int(state["step_index"])
@@ -250,9 +298,14 @@ class InterleavedTrainer:
         self._pending_lesson_event = bool(state.get("pending_lesson_event", False))
         self._pending_eval_signals = dict(state.get("pending_eval_signals", {}))
 
-    def step(self, objective_batches: dict[str, object],
-             forward_loss: Callable[[str, object], LossBundle], *, lesson_event: bool = False,
-             eval_signals: dict | None = None) -> StepResult:
+    def step(
+        self,
+        objective_batches: dict[str, object],
+        forward_loss: Callable[[str, object], LossBundle],
+        *,
+        lesson_event: bool = False,
+        eval_signals: dict | None = None,
+    ) -> StepResult:
         """Run one optimizer step from any supplied objective batches.
 
         ``forward_loss(name, batch)`` executes the shared model and relevant
@@ -271,8 +324,9 @@ class InterleavedTrainer:
         self.model.train()
         self._set_learning_rates(self.step_index)
         self.optimizer.zero_grad(set_to_none=True)
-        accumulated = (len(objective_batches) == 1
-                       and isinstance(next(iter(objective_batches.values())), AccumulatedBatches))
+        accumulated = len(objective_batches) == 1 and isinstance(
+            next(iter(objective_batches.values())), AccumulatedBatches
+        )
         if accumulated:
             objective = next(iter(objective_batches))
             microbatches = objective_batches[objective].batches
@@ -287,21 +341,32 @@ class InterleavedTrainer:
                         f"non-finite language objective at step {self.step_index + 1}"
                     )
                 (micro_total / len(microbatches)).backward()
-                objective_total = (micro_total.detach() / len(microbatches)
-                                   if objective_total is None else
-                                   objective_total + micro_total.detach() / len(microbatches))
-                for name in ("text", "same_state", "transition", "logic", "dialogue",
-                             "workspace_kv", "auxiliary"):
+                objective_total = (
+                    micro_total.detach() / len(microbatches)
+                    if objective_total is None
+                    else objective_total + micro_total.detach() / len(microbatches)
+                )
+                for name in (
+                    "text",
+                    "same_state",
+                    "transition",
+                    "logic",
+                    "dialogue",
+                    "workspace_kv",
+                    "auxiliary",
+                ):
                     value = getattr(bundle, name)
                     if value is not None:
-                        component_sums[name] = component_sums.get(name, torch.zeros_like(
-                            value.detach(), dtype=torch.float32
-                        )) + value.detach().float() / len(microbatches)
+                        component_sums[name] = component_sums.get(
+                            name, torch.zeros_like(value.detach(), dtype=torch.float32)
+                        ) + value.detach().float() / len(microbatches)
             means = component_sums
             consolidation = self._consolidation_penalty()
             if not torch.isfinite(consolidation):
                 self.optimizer.zero_grad(set_to_none=True)
-                raise FloatingPointError(f"non-finite consolidation penalty at step {self.step_index + 1}")
+                raise FloatingPointError(
+                    f"non-finite consolidation penalty at step {self.step_index + 1}"
+                )
             if consolidation.requires_grad:
                 consolidation.backward()
             total = objective_total + consolidation.detach()
@@ -309,15 +374,24 @@ class InterleavedTrainer:
             losses = [forward_loss(name, batch) for name, batch in objective_batches.items()]
             components: dict[str, list[torch.Tensor]] = {}
             for bundle in losses:
-                for name in ("text", "same_state", "transition", "logic", "dialogue",
-                             "workspace_kv", "auxiliary"):
+                for name in (
+                    "text",
+                    "same_state",
+                    "transition",
+                    "logic",
+                    "dialogue",
+                    "workspace_kv",
+                    "auxiliary",
+                ):
                     value = getattr(bundle, name)
                     if value is not None:
                         components.setdefault(name, []).append(value)
             means = {name: torch.stack(values).mean() for name, values in components.items()}
             total = LossBundle(**means).total(self.weights) + self._consolidation_penalty()
             if not torch.isfinite(total):
-                raise FloatingPointError(f"non-finite language objective at step {self.step_index + 1}")
+                raise FloatingPointError(
+                    f"non-finite language objective at step {self.step_index + 1}"
+                )
             total.backward()
         params = [parameter for parameter in self.model.parameters() if parameter.grad is not None]
         all_grad_norms = []
@@ -333,7 +407,11 @@ class InterleavedTrainer:
                 if name in self.consolidation_importance and parameter.grad is not None:
                     grad = parameter.grad.detach().float()
                     self.consolidation_importance[name].mul_(0.99).addcmul_(grad, grad, value=0.01)
-        grad_norm = torch.linalg.vector_norm(torch.stack(all_grad_norms)) if all_grad_norms else total.new_zeros(())
+        grad_norm = (
+            torch.linalg.vector_norm(torch.stack(all_grad_norms))
+            if all_grad_norms
+            else total.new_zeros(())
+        )
         grad_norm_value = float(grad_norm.detach())
         if not math.isfinite(grad_norm_value):
             self.optimizer.zero_grad(set_to_none=True)
@@ -346,9 +424,17 @@ class InterleavedTrainer:
         workspace_parameter_stats = {}
         if capture_workspace_parameters:
             probes = (
-                ".Wo.weight", ".Wo.bias", ".Wk.weight", ".Wv.weight",
-                ".Wu.weight", ".Wq.weight", ".slot_keys", ".read_keys",
-                ".read_gate", ".retrieval_query.weight", ".retrieval_value.weight",
+                ".Wo.weight",
+                ".Wo.bias",
+                ".Wk.weight",
+                ".Wv.weight",
+                ".Wu.weight",
+                ".Wq.weight",
+                ".slot_keys",
+                ".read_keys",
+                ".read_gate",
+                ".retrieval_query.weight",
+                ".retrieval_value.weight",
                 ".bc_Wo.",
             )
             for name, parameter in self.model.named_parameters():
@@ -361,7 +447,8 @@ class InterleavedTrainer:
                     "parameter_rms_before": float(before.square().mean().sqrt()),
                     "gradient_rms_preclip": (
                         float(grad.detach().float().square().mean().sqrt())
-                        if grad is not None else None
+                        if grad is not None
+                        else None
                     ),
                     "gradient_rms_postclip": None,
                     "update_rms": None,
@@ -377,17 +464,23 @@ class InterleavedTrainer:
         loss_gate_applied = False
         if clip_threshold is not None:
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), clip_threshold)
-        clip_scale = min(clip_threshold / max(grad_norm_value, 1e-12), 1.0) if clip_threshold else 1.0
+        clip_scale = (
+            min(clip_threshold / max(grad_norm_value, 1e-12), 1.0) if clip_threshold else 1.0
+        )
         if self.neuromodulator and self.gradient_gating:
-            if (self.neuromodulator.gn_ema is not None
-                    and grad_norm_value > self.gate_kappa * max(self.neuromodulator.gn_ema, 1e-8)):
+            if self.neuromodulator.gn_ema is not None and grad_norm_value > self.gate_kappa * max(
+                self.neuromodulator.gn_ema, 1e-8
+            ):
                 for parameter in params:
                     parameter.grad.mul_(0.25)
                 gradient_gate_applied = True
         loss_value = float(total.detach())
-        if (self.neuromodulator and self.loss_outlier_gating
-                and self.neuromodulator.loss_observations >= 2
-                and self.neuromodulator.loss_fast is not None):
+        if (
+            self.neuromodulator
+            and self.loss_outlier_gating
+            and self.neuromodulator.loss_observations >= 2
+            and self.neuromodulator.loss_fast is not None
+        ):
             loss_std = math.sqrt(max(self.neuromodulator.loss_var or 0.0, 0.0))
             if loss_value > self.neuromodulator.loss_fast + 3.0 * loss_std:
                 for parameter in params:
@@ -400,11 +493,13 @@ class InterleavedTrainer:
                 grad = parameter.grad
                 workspace_parameter_stats[name]["gradient_rms_postclip"] = (
                     float(grad.detach().float().square().mean().sqrt())
-                    if grad is not None else None
+                    if grad is not None
+                    else None
                 )
         self.optimizer.step()
         self.grad_norm_ema = (
-            grad_norm_value if self.grad_norm_ema is None
+            grad_norm_value
+            if self.grad_norm_ema is None
             else 0.98 * self.grad_norm_ema + 0.02 * grad_norm_value
         )
         if capture_workspace_parameters:
@@ -433,24 +528,33 @@ class InterleavedTrainer:
             if eval_signals:
                 self._pending_eval_signals.update(eval_signals)
             self.neuromodulator.observe(loss_value, grad_norm_value, clipped)
-            self.neuromodulator.update(self.step_index,
-                                       lesson_event=self._pending_lesson_event,
-                                       eval_signals=self._pending_eval_signals)
+            self.neuromodulator.update(
+                self.step_index,
+                lesson_event=self._pending_lesson_event,
+                eval_signals=self._pending_eval_signals,
+            )
             if self.step_index % self.neuromodulator.update_every == 0:
                 self._pending_lesson_event = False
                 self._pending_eval_signals = {}
         return StepResult(
-            self.step_index, float(total.detach()),
+            self.step_index,
+            float(total.detach()),
             {name: float(value.detach()) for name, value in means.items()},
-            grad_norm=grad_norm_value, clipped=clipped,
+            grad_norm=grad_norm_value,
+            clipped=clipped,
             gradient_gate_applied=gradient_gate_applied,
             loss_gate_applied=loss_gate_applied,
             clip_threshold=clip_threshold,
             clip_scale=clip_scale,
         )
 
-    def train(self, batches: Iterable[dict[str, object]],
-              forward_loss: Callable[[str, object], LossBundle], *, max_steps: int | None = None):
+    def train(
+        self,
+        batches: Iterable[dict[str, object]],
+        forward_loss: Callable[[str, object], LossBundle],
+        *,
+        max_steps: int | None = None,
+    ):
         for objective_batches in batches:
             if max_steps is not None and self.step_index >= max_steps:
                 break

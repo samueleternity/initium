@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import gzip
-from pathlib import Path
+import json
 import random
+from pathlib import Path
 
 
 class JsonlBatchStream:
@@ -50,8 +50,12 @@ class JsonlBatchStream:
     def _load_current(self):
         index = self.order[self.file_cursor]
         with self._open(self.paths[index]) as stream:
-            self._rows = [row for line in stream if line.strip()
-                          if (row := json.loads(line)).get("split", "train") == self.split]
+            self._rows = [
+                row
+                for line in stream
+                if line.strip()
+                if (row := json.loads(line)).get("split", "train") == self.split
+            ]
         random.Random(self.seed + self.epoch * 1_000_003 + index).shuffle(self._rows)
 
     @staticmethod
@@ -75,13 +79,17 @@ class JsonlBatchStream:
                 self._rows = None
                 continue
             take = min(self.batch_size - len(batch), len(self._rows) - self.row_cursor)
-            batch.extend(self._rows[self.row_cursor:self.row_cursor + take])
+            batch.extend(self._rows[self.row_cursor : self.row_cursor + take])
             self.row_cursor += take
         return batch
 
     def state_dict(self):
-        return {"epoch": self.epoch, "order": list(self.order),
-                "file_cursor": self.file_cursor, "row_cursor": self.row_cursor}
+        return {
+            "epoch": self.epoch,
+            "order": list(self.order),
+            "file_cursor": self.file_cursor,
+            "row_cursor": self.row_cursor,
+        }
 
     def load_state_dict(self, state):
         if any(index < 0 or index >= len(self.paths) for index in state.get("order", [])):

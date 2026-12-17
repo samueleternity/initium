@@ -494,9 +494,9 @@ class SplitGraphDNC(nn.Module):
         workspace_moe_broadcast_blocks = tuple(int(i) for i in workspace_moe_broadcast_blocks)
         if any(i < 0 or i >= num_backbone_blocks for i in workspace_moe_broadcast_blocks):
             raise ValueError("workspace MoE broadcast block index is outside the backbone")
-        backbone_moe_enabled = (
-            moe_enabled and moe_placement in ("all", "backbone")
-        ) or bool(workspace_moe_broadcast_blocks)
+        backbone_moe_enabled = (moe_enabled and moe_placement in ("all", "backbone")) or bool(
+            workspace_moe_broadcast_blocks
+        )
         combiner_moe_enabled = (
             self.dnc_enabled and moe_enabled and moe_placement in ("all", "combiner")
         )
@@ -651,7 +651,9 @@ class SplitGraphDNC(nn.Module):
             moe_active_blocks=(workspace_moe_broadcast_blocks or None),
             workspace_broadcast_blocks=workspace_moe_broadcast_blocks,
             workspace_broadcast_update_mode=workspace_moe_update_mode,
-            workspace_broadcast_slots=(workspace_num_slots if workspace_moe_broadcast_blocks else 0),
+            workspace_broadcast_slots=(
+                workspace_num_slots if workspace_moe_broadcast_blocks else 0
+            ),
             workspace_broadcast_key_dim=workspace_key_dim,
             workspace_broadcast_chunk=workspace_scan_chunk,
             workspace_broadcast_write_topk=workspace_write_topk,
@@ -1031,7 +1033,8 @@ class SplitGraphDNC(nn.Module):
                 recurrent_feedback=workspace_recurrent_feedback,
                 feedback_broadcast_blocks=(
                     tuple(workspace_feedback_broadcast_blocks)
-                    if workspace_feedback_broadcast_blocks else None
+                    if workspace_feedback_broadcast_blocks
+                    else None
                 ),
                 ignition_feedback_only=workspace_ignition_feedback_only,
                 reader_conditioned_ignition=workspace_reader_conditioned_ignition,
@@ -1182,8 +1185,11 @@ class SplitGraphDNC(nn.Module):
             disabled_targets = self.eval_modulation_bypass_targets
             if disabled_targets:
                 mod = {
-                    block: {target: value for target, value in values.items()
-                            if target not in disabled_targets}
+                    block: {
+                        target: value
+                        for target, value in values.items()
+                        if target not in disabled_targets
+                    }
                     for block, values in mod.items()
                 }
                 if not any(values for values in mod.values()):
@@ -1834,11 +1840,18 @@ class SplitGraphDNC(nn.Module):
             compute_prediction_error(features)
 
         moe_workspace_states = None
-        if self.parallel_workspace is not None or getattr(self.backbone, "workspace_broadcast", None) is not None:
+        if (
+            self.parallel_workspace is not None
+            or getattr(self.backbone, "workspace_broadcast", None) is not None
+        ):
             if start_step:
                 raise ValueError("parallel workspace paths do not support start_step>0")
             ws_state = None
-            if self.parallel_workspace is not None and isinstance(chx, dict) and not reset_experience:
+            if (
+                self.parallel_workspace is not None
+                and isinstance(chx, dict)
+                and not reset_experience
+            ):
                 ws_state = chx.get("_initium_workspace_state")
             if self.parallel_workspace is not None and ws_state is None:
                 ws_state = self.parallel_workspace.init_state(B, device=input.device)
@@ -1847,26 +1860,30 @@ class SplitGraphDNC(nn.Module):
             if moe_workspace_states is None:
                 moe_workspace_states = {}
             ws_valid = input_valid_mask if input_valid_mask is not None else input.ne(0).any(-1)
-            H, workspace_state, self._ws_aux, moe_workspace_states = self.backbone.forward_with_parallel_workspace(
-                input,
-                workspace=self.parallel_workspace,
-                ws_block=self.workspace_block_index,
-                ws_state=ws_state,
-                moe_workspace_states=moe_workspace_states,
-                token_mask=sequence_valid_mask,
-                input_token_ids=input_token_ids,
-                input_valid_mask=ws_valid,
-                bypass=self.workspace_eval_bypass,
-                shuffle_readback=self.workspace_eval_shuffle_readback,
-                permute_readback=self.workspace_eval_permute_readback,
-                modulation_fn=self._modulation_fn(ws_valid),
-                mod_blocks=tuple(self.modulation_head.mod_blocks)
-                if self.modulation_head is not None
-                else (),
-                interlayer_modulation_refresh=self.modulation_interlayer_refresh,
-                inter_layer_read=(inject_inter_layer_read if inter_layer_memory_enabled else None),
-                inter_layer_read_every_block=inter_layer_memory_every_block,
-                collect_workspace_kv_records=self.workspace_kv_memory is not None,
+            H, workspace_state, self._ws_aux, moe_workspace_states = (
+                self.backbone.forward_with_parallel_workspace(
+                    input,
+                    workspace=self.parallel_workspace,
+                    ws_block=self.workspace_block_index,
+                    ws_state=ws_state,
+                    moe_workspace_states=moe_workspace_states,
+                    token_mask=sequence_valid_mask,
+                    input_token_ids=input_token_ids,
+                    input_valid_mask=ws_valid,
+                    bypass=self.workspace_eval_bypass,
+                    shuffle_readback=self.workspace_eval_shuffle_readback,
+                    permute_readback=self.workspace_eval_permute_readback,
+                    modulation_fn=self._modulation_fn(ws_valid),
+                    mod_blocks=tuple(self.modulation_head.mod_blocks)
+                    if self.modulation_head is not None
+                    else (),
+                    interlayer_modulation_refresh=self.modulation_interlayer_refresh,
+                    inter_layer_read=(
+                        inject_inter_layer_read if inter_layer_memory_enabled else None
+                    ),
+                    inter_layer_read_every_block=inter_layer_memory_every_block,
+                    collect_workspace_kv_records=self.workspace_kv_memory is not None,
+                )
             )
             if inter_layer_memory_enabled:
                 inter_layer_memory_read_done = True

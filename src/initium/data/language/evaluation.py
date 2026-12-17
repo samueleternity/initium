@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, asdict
 import json
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
-
 CAPABILITY_SUITES = (
-    "language", "meaning", "world_model", "memory", "conversation", "generalization",
+    "language",
+    "meaning",
+    "world_model",
+    "memory",
+    "conversation",
+    "generalization",
     "data_integrity",
 )
 
@@ -42,5 +46,10 @@ def contamination_report(document_ids: list[str], heldout_ids: list[str]):
     train = set(document_ids)
     heldout = set(heldout_ids)
     overlap = sorted(train & heldout)
-    return {"train_documents": len(train), "heldout_documents": len(heldout),
-            "overlap_count": len(overlap), "clean": not overlap, "overlap_ids": overlap[:100]}
+    return {
+        "train_documents": len(train),
+        "heldout_documents": len(heldout),
+        "overlap_count": len(overlap),
+        "clean": not overlap,
+        "overlap_ids": overlap[:100],
+    }

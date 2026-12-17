@@ -25,8 +25,12 @@ class Neuromodulator:
         mode: str = "off",
         seed: int = 0,
     ):
-        if (r < 1.0 or update_every < 1 or not 0.0 <= slew
-                or not 0.0 <= clipped_rate_threshold <= 1.0):
+        if (
+            r < 1.0
+            or update_every < 1
+            or not 0.0 <= slew
+            or not 0.0 <= clipped_rate_threshold <= 1.0
+        ):
             raise ValueError(
                 "range must be >= 1, update_every >= 1, slew nonnegative, "
                 "and clipped-rate threshold in [0, 1]"
@@ -107,8 +111,7 @@ class Neuromodulator:
         progress = (self.loss_slow - self.loss_fast) / max(abs(self.loss_slow), 1e-8)
         unstable = (
             self.gn_slow is not None and self.gn_slow > 0 and self.gn_ema > 2.0 * self.gn_slow
-        ) or (self.clipped_ema is not None
-              and self.clipped_ema > self.clipped_rate_threshold)
+        ) or (self.clipped_ema is not None and self.clipped_ema > self.clipped_rate_threshold)
         if unstable:
             return 1.0 / self.r
         if progress < 0.005:

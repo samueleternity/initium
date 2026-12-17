@@ -15,17 +15,27 @@ counts include one Initium ``<eos>`` marker after each retained document.
 from __future__ import annotations
 
 import argparse
-from array import array
 import gzip
 import hashlib
 import json
-from pathlib import Path
 import sys
-
+from array import array
+from pathlib import Path
 
 SPECIAL_TOKENS = (
-    "<pad>", "<unk>", "<bos>", "<eos>", "<system>", "<user>", "<assistant>",
-    "<tool>", "<turn_end>", "<state>", "<action>", "<memory>", "<refusal>",
+    "<pad>",
+    "<unk>",
+    "<bos>",
+    "<eos>",
+    "<system>",
+    "<user>",
+    "<assistant>",
+    "<tool>",
+    "<turn_end>",
+    "<state>",
+    "<action>",
+    "<memory>",
+    "<refusal>",
 )
 SPLITS = ("train", "validation", "test")
 
@@ -64,16 +74,29 @@ def _flush(handle, buffer: array) -> None:
         buffer.tofile(handle)
 
 
-def build(dataset_name: str, tokenizer_name: str, output: Path, target_tokens: int,
-          *, text_column: str, id_column: str, shuffle_buffer: int, seed: int,
-          tokenize_batch_size: int, license_name: str, dataset_config: str | None,
-          split_name: str):
+def build(
+    dataset_name: str,
+    tokenizer_name: str,
+    output: Path,
+    target_tokens: int,
+    *,
+    text_column: str,
+    id_column: str,
+    shuffle_buffer: int,
+    seed: int,
+    tokenize_batch_size: int,
+    license_name: str,
+    dataset_config: str | None,
+    split_name: str,
+):
     try:
         from datasets import load_dataset
         from tqdm.auto import tqdm
         from transformers import AutoTokenizer
     except ImportError as exc:
-        raise SystemExit("Install dependencies first: pip install datasets transformers tqdm") from exc
+        raise SystemExit(
+            "Install dependencies first: pip install datasets transformers tqdm"
+        ) from exc
 
     if target_tokens < 300:
         raise ValueError("target token count must be at least 300")
@@ -85,14 +108,19 @@ def build(dataset_name: str, tokenizer_name: str, output: Path, target_tokens: i
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, use_fast=True)
     if not tokenizer.is_fast:
         raise ValueError("a fast Hugging Face tokenizer is required to export tokenizer.json")
-    tokenizer.add_special_tokens({
-        "pad_token": "<pad>",
-        "unk_token": "<unk>",
-        "bos_token": "<bos>",
-        "eos_token": "<eos>",
-        "additional_special_tokens": [token for token in SPECIAL_TOKENS
-                                       if token not in {"<pad>", "<unk>", "<bos>", "<eos>"}],
-    })
+    tokenizer.add_special_tokens(
+        {
+            "pad_token": "<pad>",
+            "unk_token": "<unk>",
+            "bos_token": "<bos>",
+            "eos_token": "<eos>",
+            "additional_special_tokens": [
+                token
+                for token in SPECIAL_TOKENS
+                if token not in {"<pad>", "<unk>", "<bos>", "<eos>"}
+            ],
+        }
+    )
     tokenizer.save_pretrained(tokenizer_dir)
     vocab_size = len(tokenizer)
     if vocab_size > 65_536:
@@ -115,8 +143,9 @@ def build(dataset_name: str, tokenizer_name: str, output: Path, target_tokens: i
     token_root.mkdir(exist_ok=True)
     index_root.mkdir(exist_ok=True)
     handles = {name: (token_root / f"{name}.u16").open("wb") for name in SPLITS}
-    indexes = {name: gzip.open(index_root / f"{name}.jsonl.gz", "wt", encoding="utf-8")
-               for name in SPLITS}
+    indexes = {
+        name: gzip.open(index_root / f"{name}.jsonl.gz", "wt", encoding="utf-8") for name in SPLITS
+    }
     buffers = {name: array("H") for name in SPLITS}
     counts = {name: 0 for name in SPLITS}
     docs = {name: 0 for name in SPLITS}
@@ -128,8 +157,10 @@ def build(dataset_name: str, tokenizer_name: str, output: Path, target_tokens: i
         if not batch_rows:
             return
         texts = [row[1] for row in batch_rows]
-        encoded = tokenizer(texts, add_special_tokens=False, return_attention_mask=False)["input_ids"]
-        for (doc_id, text, source_split), ids in zip(batch_rows, encoded):
+        encoded = tokenizer(texts, add_special_tokens=False, return_attention_mask=False)[
+            "input_ids"
+        ]
+        for (doc_id, _text, source_split), ids in zip(batch_rows, encoded):
             split = source_split
             remaining = targets[split] - counts[split]
             if remaining <= 0:
@@ -148,10 +179,19 @@ def build(dataset_name: str, tokenizer_name: str, output: Path, target_tokens: i
             token_offset[split] += len(ids)
             counts[split] += len(ids)
             docs[split] += 1
-            indexes[split].write(json.dumps({
-                "doc_id": doc_id, "source": dataset_name, "license": license_name,
-                "token_offset": offset, "token_count": len(ids),
-            }, ensure_ascii=False) + "\n")
+            indexes[split].write(
+                json.dumps(
+                    {
+                        "doc_id": doc_id,
+                        "source": dataset_name,
+                        "license": license_name,
+                        "token_offset": offset,
+                        "token_count": len(ids),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
             progress.update(len(ids))
         batch_rows.clear()
 
@@ -206,8 +246,9 @@ def build(dataset_name: str, tokenizer_name: str, output: Path, target_tokens: i
         "shuffle_seed": seed,
         "shuffle_buffer": shuffle_buffer,
     }
-    (output / "corpus_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
-                                                  encoding="utf-8")
+    (output / "corpus_manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
     for name in SPLITS:
         expected = counts[name] * 2
         actual = (token_root / f"{name}.u16").stat().st_size
@@ -231,11 +272,20 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--license", default="CC-BY-4.0")
     args = parser.parse_args()
-    build(args.dataset, args.tokenizer, args.output, args.target_tokens,
-          text_column=args.text_column, id_column=args.id_column,
-          shuffle_buffer=args.shuffle_buffer, seed=args.seed,
-          tokenize_batch_size=args.tokenize_batch_size, license_name=args.license,
-          dataset_config=args.dataset_config, split_name=args.dataset_split)
+    build(
+        args.dataset,
+        args.tokenizer,
+        args.output,
+        args.target_tokens,
+        text_column=args.text_column,
+        id_column=args.id_column,
+        shuffle_buffer=args.shuffle_buffer,
+        seed=args.seed,
+        tokenize_batch_size=args.tokenize_batch_size,
+        license_name=args.license,
+        dataset_config=args.dataset_config,
+        split_name=args.dataset_split,
+    )
 
 
 if __name__ == "__main__":

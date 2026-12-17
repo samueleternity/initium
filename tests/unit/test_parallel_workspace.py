@@ -110,7 +110,11 @@ def test_workspace_parameters_receive_finite_nonzero_gradients():
 
 def test_ignition_training_gate_has_straight_through_probability_gradient():
     workspace = ParallelWorkspace(
-        d_model=4, num_slots=2, key_dim=2, chunk=2, ignition=True,
+        d_model=4,
+        num_slots=2,
+        key_dim=2,
+        chunk=2,
+        ignition=True,
     ).train()
     probability = torch.tensor([[0.2, 0.8]], requires_grad=True)
 
@@ -123,7 +127,11 @@ def test_ignition_training_gate_has_straight_through_probability_gradient():
 
 def test_ignition_fixed_rate_controls_respect_valid_tokens_and_match_budget():
     workspace = ParallelWorkspace(
-        d_model=4, num_slots=2, key_dim=2, chunk=2, ignition=True,
+        d_model=4,
+        num_slots=2,
+        key_dim=2,
+        chunk=2,
+        ignition=True,
     ).eval()
     probability = torch.tensor([[0.1, 0.9, 0.2, 0.8], [0.9, 0.7, 0.5, 0.1]])
     valid = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 1]], dtype=torch.bool)
@@ -149,8 +157,12 @@ def test_ignition_fixed_rate_controls_respect_valid_tokens_and_match_budget():
 def test_ignition_gates_direct_read_and_each_configured_broadcast_reader():
     torch.manual_seed(307)
     workspace = ParallelWorkspace(
-        d_model=6, num_slots=3, key_dim=4, chunk=3,
-        ignition=True, broadcast_blocks=(2, 3),
+        d_model=6,
+        num_slots=3,
+        key_dim=4,
+        chunk=3,
+        ignition=True,
+        broadcast_blocks=(2, 3),
     ).eval()
     with torch.no_grad():
         workspace.Wv.weight.normal_(0.0, 0.2)

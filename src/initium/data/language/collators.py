@@ -16,8 +16,8 @@ def _pad(sequences, *, pad_id: int, max_length: int | None = None):
     mask = torch.zeros((len(sequences), width), dtype=torch.bool)
     for index, sequence in enumerate(sequences):
         row = sequence[:width]
-        ids[index, :len(row)] = torch.tensor(row, dtype=torch.long)
-        mask[index, :len(row)] = True
+        ids[index, : len(row)] = torch.tensor(row, dtype=torch.long)
+        mask[index, : len(row)] = True
     return ids, mask
 
 
@@ -32,7 +32,7 @@ class LanguageCollator:
             raise ValueError("tokenizer must define <pad>, <eos>, and <unk>")
 
     def text(self, rows):
-        sequences = [list(row["input_ids"][:self.max_length]) for row in rows]
+        sequences = [list(row["input_ids"][: self.max_length]) for row in rows]
         ids, mask = _pad(sequences, pad_id=self.pad_id)
         labels = ids.clone().masked_fill(~mask, -100)
         return {"input_ids": ids, "attention_mask": mask, "labels": labels}
@@ -44,9 +44,13 @@ class LanguageCollator:
         second = [_encode(self.tokenizer, row["second"], self.max_length) for row in rows]
         first_ids, first_mask = _pad(first, pad_id=self.pad_id)
         second_ids, second_mask = _pad(second, pad_id=self.pad_id)
-        return {"first_ids": first_ids, "first_mask": first_mask,
-                "second_ids": second_ids, "second_mask": second_mask,
-                "state_ids": [row["state_id"] for row in rows]}
+        return {
+            "first_ids": first_ids,
+            "first_mask": first_mask,
+            "second_ids": second_ids,
+            "second_mask": second_mask,
+            "state_ids": [row["state_id"] for row in rows],
+        }
 
     @staticmethod
     def _state_text(state):
@@ -59,24 +63,37 @@ class LanguageCollator:
         )
 
     def transition(self, rows):
-        before = [_encode(self.tokenizer, self._state_text(row["before"]), self.max_length) for row in rows]
-        after = [_encode(self.tokenizer, self._state_text(row["after"]), self.max_length) for row in rows]
+        before = [
+            _encode(self.tokenizer, self._state_text(row["before"]), self.max_length)
+            for row in rows
+        ]
+        after = [
+            _encode(self.tokenizer, self._state_text(row["after"]), self.max_length) for row in rows
+        ]
         actions = [_encode(self.tokenizer, row["action"], self.max_length)[0] for row in rows]
         before_ids, before_mask = _pad(before, pad_id=self.pad_id)
         after_ids, after_mask = _pad(after, pad_id=self.pad_id)
-        return {"before_ids": before_ids, "before_mask": before_mask,
-                "after_ids": after_ids, "after_mask": after_mask,
-                "action_ids": torch.tensor(actions, dtype=torch.long),
-                "valid": torch.tensor([row["valid"] for row in rows], dtype=torch.bool)}
+        return {
+            "before_ids": before_ids,
+            "before_mask": before_mask,
+            "after_ids": after_ids,
+            "after_mask": after_mask,
+            "action_ids": torch.tensor(actions, dtype=torch.long),
+            "valid": torch.tensor([row["valid"] for row in rows], dtype=torch.bool),
+        }
 
     def logic(self, rows):
         ids = [_encode(self.tokenizer, row["query"], self.max_length) for row in rows]
         input_ids, mask = _pad(ids, pad_id=self.pad_id)
         label_ids = {
-            "valid_transition": 0, "invalid_transition": 1,
-            "relation_composition_true": 2, "relation_composition_false": 3,
-            "contradiction": 4, "consistent": 5,
-            "counterfactual_changed": 6, "counterfactual_unchanged": 7,
+            "valid_transition": 0,
+            "invalid_transition": 1,
+            "relation_composition_true": 2,
+            "relation_composition_false": 3,
+            "contradiction": 4,
+            "consistent": 5,
+            "counterfactual_changed": 6,
+            "counterfactual_unchanged": 7,
         }
         try:
             labels = torch.tensor([label_ids[row["label"]] for row in rows])
@@ -85,12 +102,13 @@ class LanguageCollator:
         return {"input_ids": input_ids, "attention_mask": mask, "labels": labels}
 
     def dialogue(self, encoded_rows):
-        ids, masks = _pad([row["input_ids"][:self.max_length] for row in encoded_rows],
-                          pad_id=self.pad_id)
+        ids, masks = _pad(
+            [row["input_ids"][: self.max_length] for row in encoded_rows], pad_id=self.pad_id
+        )
         labels = torch.full_like(ids, -100)
         for index, row in enumerate(encoded_rows):
-            target = row["labels"][:self.max_length]
-            labels[index, :len(target)] = torch.tensor(target, dtype=torch.long)
+            target = row["labels"][: self.max_length]
+            labels[index, : len(target)] = torch.tensor(target, dtype=torch.long)
         return {"input_ids": ids, "attention_mask": masks, "labels": labels}
 
     def workspace_key_value(self, rows):
@@ -102,8 +120,11 @@ class LanguageCollator:
             answer_position = int(row["answer_position"])
             value_positions = [int(position) for position in row["value_positions"]]
             if len(sequence) > self.max_length:
-                if (not value_positions or not 0 < query_position < len(sequence)
-                        or not query_position <= answer_position < len(sequence)):
+                if (
+                    not value_positions
+                    or not 0 < query_position < len(sequence)
+                    or not query_position <= answer_position < len(sequence)
+                ):
                     raise ValueError("workspace key/value row has invalid task positions")
                 prefix_end = max(value_positions) + 1
                 tail_start = query_position - 1  # preserve <user>, cue, answer, and turn end
@@ -133,15 +154,23 @@ class LanguageCollator:
                 raise ValueError("workspace key/value answer position must follow its query")
             labels[batch_index, answer_position] = int(row["answer_token_id"])
         candidate_count = len(rows[0]["value_positions"])
-        if candidate_count < 2 or any(len(row["value_positions"]) != candidate_count for row in rows):
-            raise ValueError("workspace key/value batches require the same count of >=2 candidate values")
+        if candidate_count < 2 or any(
+            len(row["value_positions"]) != candidate_count for row in rows
+        ):
+            raise ValueError(
+                "workspace key/value batches require the same count of >=2 candidate values"
+            )
         return {
             "input_ids": ids,
             "attention_mask": mask,
             "labels": labels,
             "query_positions": torch.tensor(query_positions, dtype=torch.long),
-            "value_positions": torch.tensor([row["value_positions"] for row in rows], dtype=torch.long),
+            "value_positions": torch.tensor(
+                [row["value_positions"] for row in rows], dtype=torch.long
+            ),
             "target_indices": torch.tensor([row["target_index"] for row in rows], dtype=torch.long),
             "answer_positions": torch.tensor(answer_positions, dtype=torch.long),
-            "answer_token_ids": torch.tensor([row["answer_token_id"] for row in rows], dtype=torch.long),
+            "answer_token_ids": torch.tensor(
+                [row["answer_token_id"] for row in rows], dtype=torch.long
+            ),
         }

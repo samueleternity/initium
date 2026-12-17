@@ -14,8 +14,8 @@ import math
 from pathlib import Path
 
 import torch
-from torch import nn
 import torch.nn.functional as F
+from torch import nn
 
 from initium.data.language.batch_stream import JsonlBatchStream
 from initium.data.language.collators import LanguageCollator
@@ -58,10 +58,7 @@ def _mixture(features, gate_net, readout, candidate_logits):
         1, candidate_ids, candidate_probabilities
     )
     gate = gate_net(features["lm_answer_state"], readout)
-    probabilities = (
-        (1.0 - gate[:, None]) * lm_probabilities
-        + gate[:, None] * copy_probabilities
-    )
+    probabilities = (1.0 - gate[:, None]) * lm_probabilities + gate[:, None] * copy_probabilities
     return probabilities, gate, candidate_probabilities
 
 
@@ -132,8 +129,12 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--tokenizer-path", type=Path, required=True)
     parser.add_argument("--workspace-kv-data-dir", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True,
-                        help="JSON report path; a sibling .pt file stores gate weights")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="JSON report path; a sibling .pt file stores gate weights",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--train-steps", type=int, default=2000)
@@ -152,7 +153,9 @@ def main():
     train_path = args.workspace_kv_data_dir / "train.jsonl.gz"
     test_path = args.workspace_kv_data_dir / "test.jsonl.gz"
     if not train_path.is_file() or not test_path.is_file():
-        raise SystemExit("workspace KV data directory must contain train.jsonl.gz and test.jsonl.gz")
+        raise SystemExit(
+            "workspace KV data directory must contain train.jsonl.gz and test.jsonl.gz"
+        )
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
@@ -171,7 +174,10 @@ def main():
     train_losses = []
     for step in range(1, args.train_steps + 1):
         features = _features(
-            model, collator, train_stream.next_batch(), device,
+            model,
+            collator,
+            train_stream.next_batch(),
+            device,
             include_lm_logits=True,
         )
         probabilities, gate, _ = _mixture(
@@ -199,9 +205,7 @@ def main():
     with torch.no_grad():
         while remaining > 0:
             rows = test_stream.next_batch()[:remaining]
-            feature_batches.append(_features(
-                model, collator, rows, device, include_lm_logits=True
-            ))
+            feature_batches.append(_features(model, collator, rows, device, include_lm_logits=True))
             remaining -= len(rows)
     gate_net.eval()
     with torch.no_grad():

@@ -22,11 +22,18 @@ class LanguageModelOutput:
 class LanguageWorldModel(nn.Module):
     """Split-graph Mamba language model with the requested parallel workspace."""
 
-    def __init__(self, vocab_size: int, *, hidden_size: int = 512,
-                 architecture: ArchitectureConfig = ArchitectureConfig(),
-                 action_vocab_size: int | None = None, pad_token_id: int = 0,
-                 workspace_kv_direct_answer_head: bool = False):
+    def __init__(
+        self,
+        vocab_size: int,
+        *,
+        hidden_size: int = 512,
+        architecture: ArchitectureConfig | None = None,
+        action_vocab_size: int | None = None,
+        pad_token_id: int = 0,
+        workspace_kv_direct_answer_head: bool = False,
+    ):
         super().__init__()
+        architecture = architecture or ArchitectureConfig()
         if vocab_size < 320:
             raise ValueError("vocabulary must be at least 320 for token-ID input")
         if not architecture.split_graph or architecture.split_graph_variant != "mamba1":
@@ -102,9 +109,7 @@ class LanguageWorldModel(nn.Module):
             workspace_competition=architecture.workspace_competition,
             workspace_competition_blocks=architecture.workspace_competition_blocks,
             workspace_competition_top_k=architecture.workspace_competition_top_k,
-            workspace_intermediate_write_stages=(
-                architecture.workspace_intermediate_write_stages
-            ),
+            workspace_intermediate_write_stages=(architecture.workspace_intermediate_write_stages),
             workspace_broadcast_blocks=architecture.workspace_broadcast_blocks,
             modulation_enabled=architecture.modulation,
             modulation_targets=architecture.modulation_targets,
@@ -122,10 +127,14 @@ class LanguageWorldModel(nn.Module):
             modulation_meta_responsiveness="responsiveness" in architecture.effective_neuromod_arms,
         )
         token_adapter = getattr(self.backbone.backbone, "in_adapter", None)
-        if (not isinstance(token_adapter, nn.Linear)
-                or token_adapter.in_features != vocab_size
-                or token_adapter.out_features != hidden_size):
-            raise ValueError("tied language embeddings require a vocab-to-hidden linear input adapter")
+        if (
+            not isinstance(token_adapter, nn.Linear)
+            or token_adapter.in_features != vocab_size
+            or token_adapter.out_features != hidden_size
+        ):
+            raise ValueError(
+                "tied language embeddings require a vocab-to-hidden linear input adapter"
+            )
         nn.init.normal_(token_adapter.weight, std=0.02)
         self.objective_heads = LanguageObjectiveHeads(hidden_size, action_vocab_size or vocab_size)
         rng_state = torch.random.get_rng_state()
@@ -147,9 +156,11 @@ class LanguageWorldModel(nn.Module):
         if chunks < 2:
             chunks = 1
         if chunks > 1:
-            if (getattr(self.backbone, "parallel_workspace", None) is None
-                    and getattr(getattr(self.backbone, "backbone", None), "workspace_broadcast", None)
-                    is None):
+            if (
+                getattr(self.backbone, "parallel_workspace", None) is None
+                and getattr(getattr(self.backbone, "backbone", None), "workspace_broadcast", None)
+                is None
+            ):
                 raise ValueError("carry_chunks > 1 requires an active workspace state to carry")
             hiddens = []
             workspace_aux_losses = []
@@ -164,7 +175,8 @@ class LanguageWorldModel(nn.Module):
             workspace = getattr(self.backbone, "parallel_workspace", None)
             requested_query_positions = (
                 getattr(workspace, "token_diagnostic_query_positions", None)
-                if workspace is not None else None
+                if workspace is not None
+                else None
             )
             piece_start = 0
             for piece in token_ids.chunk(chunks, dim=1):
@@ -208,9 +220,9 @@ class LanguageWorldModel(nn.Module):
                     moe_workspace_diagnostics.append(dict(moe_diagnostics))
                 piece_start += piece.shape[1]
             self._chunk_workspace_aux_loss = (
-                sum(workspace_aux_losses[1:], workspace_aux_losses[0])
-                / len(workspace_aux_losses)
-                if workspace_aux_losses else None
+                sum(workspace_aux_losses[1:], workspace_aux_losses[0]) / len(workspace_aux_losses)
+                if workspace_aux_losses
+                else None
             )
             if workspace is not None:
                 workspace.last_retrieval_readout = (
@@ -226,7 +238,9 @@ class LanguageWorldModel(nn.Module):
                 workspace.last_token_diagnostics = (
                     {
                         **{
-                            key: torch.cat([item[key] for item in workspace_token_diagnostics], dim=1)
+                            key: torch.cat(
+                                [item[key] for item in workspace_token_diagnostics], dim=1
+                            )
                             for key in set.intersection(
                                 *(set(item) for item in workspace_token_diagnostics)
                             )
@@ -235,23 +249,35 @@ class LanguageWorldModel(nn.Module):
                         **(
                             {
                                 "query_slot_states": sum(
-                                    (item["query_slot_states"] for item in workspace_token_diagnostics
-                                     if "query_slot_states" in item),
-                                    torch.zeros_like(next(
-                                        item["query_slot_states"] for item in workspace_token_diagnostics
+                                    (
+                                        item["query_slot_states"]
+                                        for item in workspace_token_diagnostics
                                         if "query_slot_states" in item
-                                    )),
+                                    ),
+                                    torch.zeros_like(
+                                        next(
+                                            item["query_slot_states"]
+                                            for item in workspace_token_diagnostics
+                                            if "query_slot_states" in item
+                                        )
+                                    ),
                                 ),
                                 "query_slot_mask": torch.stack(
-                                    [item["query_slot_mask"] for item in workspace_token_diagnostics
-                                     if "query_slot_mask" in item]
+                                    [
+                                        item["query_slot_mask"]
+                                        for item in workspace_token_diagnostics
+                                        if "query_slot_mask" in item
+                                    ]
                                 ).any(0),
                             }
-                            if any("query_slot_states" in item for item in workspace_token_diagnostics)
+                            if any(
+                                "query_slot_states" in item for item in workspace_token_diagnostics
+                            )
                             else {}
                         ),
                     }
-                    if len(workspace_token_diagnostics) == chunks else None
+                    if len(workspace_token_diagnostics) == chunks
+                    else None
                 )
                 if requested_query_positions is not None:
                     workspace.token_diagnostic_query_positions = requested_query_positions
@@ -297,7 +323,8 @@ class LanguageWorldModel(nn.Module):
         self._chunk_workspace_aux_loss = None
         if chunk_workspace_loss is not None:
             workspace_loss = (
-                chunk_workspace_loss if workspace_loss is None
+                chunk_workspace_loss
+                if workspace_loss is None
                 else (chunk_workspace_loss + workspace_loss) / 2
             )
         if workspace is not None:
@@ -316,8 +343,9 @@ class LanguageWorldModel(nn.Module):
                 loss = pop_loss()
                 if loss is not None:
                     moe_losses.append(loss)
-        losses = [loss for loss in (modulation_loss, workspace_loss, *moe_losses)
-                  if loss is not None]
+        losses = [
+            loss for loss in (modulation_loss, workspace_loss, *moe_losses) if loss is not None
+        ]
         return sum(losses[1:], losses[0]) if losses else None
 
 

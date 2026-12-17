@@ -13,26 +13,24 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from pathlib import Path
 import random
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
 from initium.data.language.batch_stream import JsonlBatchStream
+from initium.data.language.collators import LanguageCollator
 from initium.data.language.probe_workspace_kv_decoder import (
     _checkpoint_model,
     _features,
 )
-from initium.data.language.collators import LanguageCollator
 
 
 def _features_with_query_trace(model, collator, rows, device):
     workspace = getattr(getattr(model, "backbone", None), "parallel_workspace", None)
     if workspace is not None:
-        workspace.token_diagnostic_query_positions = [
-            int(row["query_position"]) for row in rows
-        ]
+        workspace.token_diagnostic_query_positions = [int(row["query_position"]) for row in rows]
     return _features(model, collator, rows, device)
 
 
@@ -52,10 +50,7 @@ def _attach_workspace_token_metrics(model, features, rows):
     read_weights = traces["read_weights"].detach().float()
     query_slot_states = traces.get("query_slot_states")
     query_slot_mask = traces.get("query_slot_mask")
-    max_position = max(
-        max(int(position) for position in row["value_positions"])
-        for row in rows
-    )
+    max_position = max(max(int(position) for position in row["value_positions"]) for row in rows)
     max_position = max(max_position, max(int(row["query_position"]) for row in rows))
     if max_position >= write_updates.shape[1]:
         raise RuntimeError(
@@ -76,9 +71,7 @@ def _attach_workspace_token_metrics(model, features, rows):
             row["value_positions"], device=write_updates.device, dtype=torch.long
         )
         target_index = int(row["target_index"])
-        target_update = write_updates[
-            batch_index, int(value_positions[target_index].item())
-        ]
+        target_update = write_updates[batch_index, int(value_positions[target_index].item())]
         query_read = read_weights[batch_index, int(row["query_position"])]
         update_total = target_update.sum()
         update_distribution = target_update / update_total.clamp_min(1e-12)
@@ -86,50 +79,58 @@ def _attach_workspace_token_metrics(model, features, rows):
         query_read_top_slot = int(query_read.argmax().item())
         candidate_weights = write_weights[batch_index, value_positions]
         candidate_updates = write_updates[batch_index, value_positions]
-        write_entropies = -(
-            candidate_weights * candidate_weights.clamp_min(1e-8).log()
-        ).sum(-1) / slot_log
-        read_entropy = -(
-            query_read * query_read.clamp_min(1e-8).log()
-        ).sum() / slot_log
+        write_entropies = (
+            -(candidate_weights * candidate_weights.clamp_min(1e-8).log()).sum(-1) / slot_log
+        )
+        read_entropy = -(query_read * query_read.clamp_min(1e-8).log()).sum() / slot_log
         has_write = float(update_total.item()) > 0.0
         oracle_available = (
-            query_slot_states is not None and query_slot_mask is not None
-            and bool(query_slot_mask[batch_index].item()) and has_write
+            query_slot_states is not None
+            and query_slot_mask is not None
+            and bool(query_slot_mask[batch_index].item())
+            and has_write
         )
         if oracle_available:
             oracle_state = query_slot_states[batch_index, target_write_top_slot].detach().float()
             candidates = features["candidates"]["contextual_hidden"][batch_index].detach().float()
             oracle_logits.append(
-                (F.normalize(oracle_state, dim=-1).unsqueeze(0)
-                 * F.normalize(candidates, dim=-1)).sum(-1)
+                (
+                    F.normalize(oracle_state, dim=-1).unsqueeze(0) * F.normalize(candidates, dim=-1)
+                ).sum(-1)
                 / features["retrieval_temperature"]
             )
         else:
             oracle_logits.append(None)
             candidates = features["candidates"]["contextual_hidden"][batch_index].detach().float()
-        if query_slot_states is not None and query_slot_mask is not None and bool(
-            query_slot_mask[batch_index].item()
+        if (
+            query_slot_states is not None
+            and query_slot_mask is not None
+            and bool(query_slot_mask[batch_index].item())
         ):
             slot_bank = query_slot_states[batch_index].detach().float()
             reconstructed_readout = (query_read.unsqueeze(-1) * slot_bank).sum(0)
             reference_readout = features["readout"][batch_index].detach().float()
-            reconstruction_cosine = float(F.cosine_similarity(
-                reconstructed_readout.unsqueeze(0), reference_readout.unsqueeze(0), dim=-1
-            ).item())
-            reconstruction_rmse = float(torch.sqrt(torch.mean(
-                (reconstructed_readout - reference_readout).square()
-            )).item())
+            reconstruction_cosine = float(
+                F.cosine_similarity(
+                    reconstructed_readout.unsqueeze(0), reference_readout.unsqueeze(0), dim=-1
+                ).item()
+            )
+            reconstruction_rmse = float(
+                torch.sqrt(torch.mean((reconstructed_readout - reference_readout).square())).item()
+            )
 
             excluded_weights = query_read.clone()
             excluded_weights[target_write_top_slot] = 0.0
             excluded_weights = excluded_weights / excluded_weights.sum().clamp_min(1e-12)
             excluded_readout = (excluded_weights.unsqueeze(-1) * slot_bank).sum(0)
             excluded_slot_logits.append(
-                (F.normalize(excluded_readout, dim=-1).unsqueeze(0)
-                 * F.normalize(candidates, dim=-1)).sum(-1)
+                (
+                    F.normalize(excluded_readout, dim=-1).unsqueeze(0)
+                    * F.normalize(candidates, dim=-1)
+                ).sum(-1)
                 / features["retrieval_temperature"]
-                if has_write else None
+                if has_write
+                else None
             )
             for k in top_k_values:
                 selected = query_read.topk(k).indices
@@ -139,8 +140,10 @@ def _attach_workspace_token_metrics(model, features, rows):
                 selected_weights = selected_weights / selected_weights.sum().clamp_min(1e-12)
                 topk_readout = (selected_weights.unsqueeze(-1) * slot_bank).sum(0)
                 read_topk_logits[k].append(
-                    (F.normalize(topk_readout, dim=-1).unsqueeze(0)
-                     * F.normalize(candidates, dim=-1)).sum(-1)
+                    (
+                        F.normalize(topk_readout, dim=-1).unsqueeze(0)
+                        * F.normalize(candidates, dim=-1)
+                    ).sum(-1)
                     / features["retrieval_temperature"]
                 )
             ranked_slots = query_read.argsort(descending=True)
@@ -150,8 +153,10 @@ def _attach_workspace_token_metrics(model, features, rows):
                 ablated_weights = ablated_weights / ablated_weights.sum().clamp_min(1e-12)
                 ablated_readout = (ablated_weights.unsqueeze(-1) * slot_bank).sum(0)
                 rank_logits.append(
-                    (F.normalize(ablated_readout, dim=-1).unsqueeze(0)
-                     * F.normalize(candidates, dim=-1)).sum(-1)
+                    (
+                        F.normalize(ablated_readout, dim=-1).unsqueeze(0)
+                        * F.normalize(candidates, dim=-1)
+                    ).sum(-1)
                     / features["retrieval_temperature"]
                 )
         else:
@@ -162,39 +167,39 @@ def _attach_workspace_token_metrics(model, features, rows):
                 read_topk_logits[k].append(None)
             for rank_logits in read_rank_leave_one_out_logits.values():
                 rank_logits.append(None)
-        per_example.append({
-            "target_write_update_sum": float(update_total.item()),
-            "target_write_weight_entropy": float(write_entropies[target_index].item()),
-            "target_write_top_slot": target_write_top_slot,
-            "target_write_top_update": float(target_update.max().item()),
-            "query_read_entropy": float(read_entropy.item()),
-            "query_read_max_probability": float(query_read.max().item()),
-            "query_read_top_slot": query_read_top_slot,
-            "target_write_read_overlap": float(
-                (update_distribution * query_read).sum().item() if has_write else 0.0
-            ),
-            "query_read_mass_on_target_write_top_slot": float(
-                query_read[target_write_top_slot].item() if has_write else 0.0
-            ),
-            "target_write_read_top_slot_agreement": (
-                target_write_top_slot == query_read_top_slot if has_write else False
-            ),
-            "oracle_query_read_mass_on_target_write_top_slot": float(
-                query_read[target_write_top_slot].item() if has_write else 0.0
-            ),
-            "query_readout_reconstruction_cosine": reconstruction_cosine,
-            "query_readout_reconstruction_rmse": reconstruction_rmse,
-            "candidate_write_update_sums": [
-                float(candidate_updates[index].sum().item())
-                for index in range(candidate_updates.shape[0])
-            ],
-        })
+        per_example.append(
+            {
+                "target_write_update_sum": float(update_total.item()),
+                "target_write_weight_entropy": float(write_entropies[target_index].item()),
+                "target_write_top_slot": target_write_top_slot,
+                "target_write_top_update": float(target_update.max().item()),
+                "query_read_entropy": float(read_entropy.item()),
+                "query_read_max_probability": float(query_read.max().item()),
+                "query_read_top_slot": query_read_top_slot,
+                "target_write_read_overlap": float(
+                    (update_distribution * query_read).sum().item() if has_write else 0.0
+                ),
+                "query_read_mass_on_target_write_top_slot": float(
+                    query_read[target_write_top_slot].item() if has_write else 0.0
+                ),
+                "target_write_read_top_slot_agreement": (
+                    target_write_top_slot == query_read_top_slot if has_write else False
+                ),
+                "oracle_query_read_mass_on_target_write_top_slot": float(
+                    query_read[target_write_top_slot].item() if has_write else 0.0
+                ),
+                "query_readout_reconstruction_cosine": reconstruction_cosine,
+                "query_readout_reconstruction_rmse": reconstruction_rmse,
+                "candidate_write_update_sums": [
+                    float(candidate_updates[index].sum().item())
+                    for index in range(candidate_updates.shape[0])
+                ],
+            }
+        )
     features["workspace_token_metrics"] = per_example
     features["oracle_write_slot_logits"] = oracle_logits
     features["exclude_target_write_slot_logits"] = excluded_slot_logits
-    features["read_topk_logits"] = {
-        k: values for k, values in read_topk_logits.items()
-    }
+    features["read_topk_logits"] = {k: values for k, values in read_topk_logits.items()}
     features["read_rank_leave_one_out_logits"] = read_rank_leave_one_out_logits
 
 
@@ -203,28 +208,36 @@ def _batch_metrics(features, condition):
     if condition.startswith("leave_out_read_rank_"):
         rank = int(condition.rsplit("_", 1)[1])
         logits_by_example = features.get("read_rank_leave_one_out_logits", {}).get(rank, [])
-        if (len(logits_by_example) != int(features["target"].numel())
-                or any(logits is None for logits in logits_by_example)):
+        if len(logits_by_example) != int(features["target"].numel()) or any(
+            logits is None for logits in logits_by_example
+        ):
             raise RuntimeError(f"leave-one-out read-rank-{rank} diagnostic is unavailable")
         logits = torch.stack(logits_by_example)
     elif condition.startswith("read_top_k_"):
         k = int(condition.rsplit("_", 1)[1])
         logits_by_example = features.get("read_topk_logits", {}).get(k, [])
-        if (len(logits_by_example) != int(features["target"].numel())
-                or any(logits is None for logits in logits_by_example)):
+        if len(logits_by_example) != int(features["target"].numel()) or any(
+            logits is None for logits in logits_by_example
+        ):
             raise RuntimeError(f"top-{k} learned-read slot diagnostic is unavailable")
         logits = torch.stack(logits_by_example)
     elif condition == "exclude_target_write_slot":
         logits_by_example = features.get("exclude_target_write_slot_logits", [])
-        if (len(logits_by_example) != int(features["target"].numel())
-                or any(logits is None for logits in logits_by_example)):
-            raise RuntimeError("target-write-slot exclusion is unavailable for one or more examples")
+        if len(logits_by_example) != int(features["target"].numel()) or any(
+            logits is None for logits in logits_by_example
+        ):
+            raise RuntimeError(
+                "target-write-slot exclusion is unavailable for one or more examples"
+            )
         logits = torch.stack(logits_by_example)
     elif condition == "oracle_write_slot":
         oracle_logits = features.get("oracle_write_slot_logits", [])
-        if (len(oracle_logits) != int(features["target"].numel())
-                or any(logits is None for logits in oracle_logits)):
-            raise RuntimeError("oracle write-slot diagnostic is unavailable for one or more examples")
+        if len(oracle_logits) != int(features["target"].numel()) or any(
+            logits is None for logits in oracle_logits
+        ):
+            raise RuntimeError(
+                "oracle write-slot diagnostic is unavailable for one or more examples"
+            )
         logits = torch.stack(oracle_logits)
     elif condition == "zero_readout":
         readout = torch.zeros_like(readout)
@@ -234,9 +247,10 @@ def _batch_metrics(features, condition):
         readout = readout.roll(1, dims=0)
     if condition == "full":
         logits = features["retrieval_logits"]
-    elif condition not in {"oracle_write_slot", "exclude_target_write_slot"} and not condition.startswith(
-        ("read_top_k_", "leave_out_read_rank_")
-    ):
+    elif condition not in {
+        "oracle_write_slot",
+        "exclude_target_write_slot",
+    } and not condition.startswith(("read_top_k_", "leave_out_read_rank_")):
         logits = (
             F.normalize(readout, dim=-1).unsqueeze(1)
             * F.normalize(features["candidates"]["contextual_hidden"], dim=-1)
@@ -260,12 +274,8 @@ def _batch_metrics(features, condition):
     distractor_mask.scatter_(1, target_indices[:, None], False)
     distractor_cosines = cosine_scores.masked_fill(~distractor_mask, 0.0)
     mean_distractor_cosine = distractor_cosines.sum(-1) / max(1, logits.shape[-1] - 1)
-    best_distractor_cosine = cosine_scores.masked_fill(
-        ~distractor_mask, float("-inf")
-    ).amax(-1)
-    workspace_token_metrics = features.get(
-        "workspace_token_metrics", [None] * len(target_indices)
-    )
+    best_distractor_cosine = cosine_scores.masked_fill(~distractor_mask, float("-inf")).amax(-1)
+    workspace_token_metrics = features.get("workspace_token_metrics", [None] * len(target_indices))
     candidate_correct = selected_indices == target_indices
     copied_correct = copied_ids == answer_ids
     return {
@@ -290,7 +300,8 @@ def _batch_metrics(features, condition):
                 "selected_position": int(selected_indices[index].item()),
                 **(
                     workspace_token_metrics[index]
-                    if workspace_token_metrics[index] is not None else {}
+                    if workspace_token_metrics[index] is not None
+                    else {}
                 ),
             }
             for index in range(target_indices.numel())
@@ -303,11 +314,15 @@ def _combine(parts):
     denom = max(1, count)
     rows = [row for part in parts for row in part["per_example"]]
     token_metric_names = (
-        "target_write_update_sum", "target_write_weight_entropy",
-        "target_write_top_update", "query_read_entropy",
-        "query_read_max_probability", "target_write_read_overlap",
+        "target_write_update_sum",
+        "target_write_weight_entropy",
+        "target_write_top_update",
+        "query_read_entropy",
+        "query_read_max_probability",
+        "target_write_read_overlap",
         "query_read_mass_on_target_write_top_slot",
-        "query_readout_reconstruction_cosine", "query_readout_reconstruction_rmse",
+        "query_readout_reconstruction_cosine",
+        "query_readout_reconstruction_rmse",
     )
     return {
         "examples": count,
@@ -317,19 +332,21 @@ def _combine(parts):
         "target_margin": sum(part["target_margin_sum"] for part in parts) / denom,
         "target_cosine": sum(
             sum(row["target_cosine"] for row in part["per_example"]) for part in parts
-        ) / denom,
+        )
+        / denom,
         "mean_distractor_cosine": sum(
-            sum(row["mean_distractor_cosine"] for row in part["per_example"])
-            for part in parts
-        ) / denom,
+            sum(row["mean_distractor_cosine"] for row in part["per_example"]) for part in parts
+        )
+        / denom,
         "best_distractor_cosine": sum(
-            sum(row["best_distractor_cosine"] for row in part["per_example"])
-            for part in parts
-        ) / denom,
+            sum(row["best_distractor_cosine"] for row in part["per_example"]) for part in parts
+        )
+        / denom,
         "target_vs_best_cosine_margin": sum(
             sum(row["target_vs_best_cosine_margin"] for row in part["per_example"])
             for part in parts
-        ) / denom,
+        )
+        / denom,
         **{
             key: sum(row[key] for row in rows if key in row)
             / max(1, sum(key in row for row in rows))
@@ -365,13 +382,15 @@ def _paired_condition_delta(reference_parts, ablated_parts):
             sum(
                 int(ablated["candidate_correct"]) - int(reference["candidate_correct"])
                 for reference, ablated in zip(reference_rows, ablated_rows)
-            ) / max(1, count)
+            )
+            / max(1, count)
         ),
         "nll_delta_leave_out_minus_full": (
             sum(
                 ablated["candidate_nll"] - reference["candidate_nll"]
                 for reference, ablated in zip(reference_rows, ablated_rows)
-            ) / max(1, count)
+            )
+            / max(1, count)
         ),
         "correct_to_incorrect_after_removal": losses,
         "incorrect_to_correct_after_removal": wins,
@@ -405,28 +424,26 @@ def _combine_by_delay(parts, delay_batches, edges):
                     rows.append((row, delay))
         count = len(rows)
         denominator = max(1, count)
-        bins.append({
-            "delay_range_tokens": [lower, upper],
-            "upper_inclusive": upper == edges[-1],
-            "examples": count,
-            "observed_delay_min": min((delay for _, delay in rows), default=None),
-            "observed_delay_max": max((delay for _, delay in rows), default=None),
-            "observed_delay_mean": (
-                sum(delay for _, delay in rows) / denominator if count else None
-            ),
-            "candidate_accuracy": (
-                sum(row["candidate_correct"] for row, _ in rows) / denominator
-            ),
-            "copied_answer_accuracy": (
-                sum(row["copied_correct"] for row, _ in rows) / denominator
-            ),
-            "candidate_nll": (
-                sum(row["candidate_nll"] for row, _ in rows) / denominator
-            ),
-            "target_margin": (
-                sum(row["target_margin"] for row, _ in rows) / denominator
-            ),
-        })
+        bins.append(
+            {
+                "delay_range_tokens": [lower, upper],
+                "upper_inclusive": upper == edges[-1],
+                "examples": count,
+                "observed_delay_min": min((delay for _, delay in rows), default=None),
+                "observed_delay_max": max((delay for _, delay in rows), default=None),
+                "observed_delay_mean": (
+                    sum(delay for _, delay in rows) / denominator if count else None
+                ),
+                "candidate_accuracy": (
+                    sum(row["candidate_correct"] for row, _ in rows) / denominator
+                ),
+                "copied_answer_accuracy": (
+                    sum(row["copied_correct"] for row, _ in rows) / denominator
+                ),
+                "candidate_nll": (sum(row["candidate_nll"] for row, _ in rows) / denominator),
+                "target_margin": (sum(row["target_margin"] for row, _ in rows) / denominator),
+            }
+        )
     total = sum(len(part["per_example"]) for part in parts)
     binned = sum(item["examples"] for item in bins)
     return {"bins": bins, "examples_outside_bins": total - binned}
@@ -443,45 +460,56 @@ def _combine_by_target_position(parts, candidate_count):
         position_rows = [row for row in rows if row["target_position"] == position]
         count = len(position_rows)
         denominator = max(1, count)
-        positions.append({
-            "target_pair_order_position": position,
-            "examples": count,
-            "candidate_accuracy": sum(row["candidate_correct"] for row in position_rows) / denominator,
-            "copied_answer_accuracy": sum(row["copied_correct"] for row in position_rows) / denominator,
-            "candidate_nll": sum(row["candidate_nll"] for row in position_rows) / denominator,
-            "target_margin": sum(row["target_margin"] for row in position_rows) / denominator,
-            "target_cosine": sum(row["target_cosine"] for row in position_rows) / denominator,
-            "mean_distractor_cosine": sum(
-                row["mean_distractor_cosine"] for row in position_rows
-            ) / denominator,
-            "best_distractor_cosine": sum(
-                row["best_distractor_cosine"] for row in position_rows
-            ) / denominator,
-            "target_vs_best_cosine_margin": sum(
-                row["target_vs_best_cosine_margin"] for row in position_rows
-            ) / denominator,
-            **{
-                key: sum(row[key] for row in position_rows if key in row)
-                / max(1, sum(key in row for row in position_rows))
-                for key in (
-                    "target_write_update_sum", "target_write_weight_entropy",
-                    "target_write_top_update", "query_read_entropy",
-                    "query_read_max_probability", "target_write_read_overlap",
-                    "query_read_mass_on_target_write_top_slot",
-                    "query_readout_reconstruction_cosine",
-                    "query_readout_reconstruction_rmse",
+        positions.append(
+            {
+                "target_pair_order_position": position,
+                "examples": count,
+                "candidate_accuracy": sum(row["candidate_correct"] for row in position_rows)
+                / denominator,
+                "copied_answer_accuracy": sum(row["copied_correct"] for row in position_rows)
+                / denominator,
+                "candidate_nll": sum(row["candidate_nll"] for row in position_rows) / denominator,
+                "target_margin": sum(row["target_margin"] for row in position_rows) / denominator,
+                "target_cosine": sum(row["target_cosine"] for row in position_rows) / denominator,
+                "mean_distractor_cosine": sum(
+                    row["mean_distractor_cosine"] for row in position_rows
                 )
-                if any(key in row for row in position_rows)
-            },
-            "target_write_read_top_slot_agreement_rate": (
-                sum(row["target_write_read_top_slot_agreement"] for row in position_rows)
-                / max(1, sum(
-                    "target_write_read_top_slot_agreement" in row for row in position_rows
-                ))
-                if any("target_write_read_top_slot_agreement" in row for row in position_rows)
-                else None
-            ),
-        })
+                / denominator,
+                "best_distractor_cosine": sum(
+                    row["best_distractor_cosine"] for row in position_rows
+                )
+                / denominator,
+                "target_vs_best_cosine_margin": sum(
+                    row["target_vs_best_cosine_margin"] for row in position_rows
+                )
+                / denominator,
+                **{
+                    key: sum(row[key] for row in position_rows if key in row)
+                    / max(1, sum(key in row for row in position_rows))
+                    for key in (
+                        "target_write_update_sum",
+                        "target_write_weight_entropy",
+                        "target_write_top_update",
+                        "query_read_entropy",
+                        "query_read_max_probability",
+                        "target_write_read_overlap",
+                        "query_read_mass_on_target_write_top_slot",
+                        "query_readout_reconstruction_cosine",
+                        "query_readout_reconstruction_rmse",
+                    )
+                    if any(key in row for row in position_rows)
+                },
+                "target_write_read_top_slot_agreement_rate": (
+                    sum(row["target_write_read_top_slot_agreement"] for row in position_rows)
+                    / max(
+                        1,
+                        sum("target_write_read_top_slot_agreement" in row for row in position_rows),
+                    )
+                    if any("target_write_read_top_slot_agreement" in row for row in position_rows)
+                    else None
+                ),
+            }
+        )
     return {
         "positions": positions,
         "confusion_matrix": confusion,
@@ -515,7 +543,7 @@ def _permuted_target_position_rows(row, *, candidate_count, max_sequence_tokens,
     if len(value_positions) != candidate_count:
         raise ValueError("row candidate count changed during paired position probe")
     pair_end = 1 + 4 * candidate_count
-    blocks = [ids[position - 3:position + 1] for position in value_positions]
+    blocks = [ids[position - 3 : position + 1] for position in value_positions]
     if any(len(block) != 4 for block in blocks):
         raise ValueError("malformed workspace KV pair block")
     original_target = int(row["target_index"])
@@ -525,8 +553,8 @@ def _permuted_target_position_rows(row, *, candidate_count, max_sequence_tokens,
     target_key = blocks[original_target][1]
     if ids[original_query_position] != target_key:
         raise ValueError("target binding key does not match the query key")
-    filler = ids[pair_end:original_query_position - 1]
-    suffix = ids[original_query_position - 1:]
+    filler = ids[pair_end : original_query_position - 1]
+    suffix = ids[original_query_position - 1 :]
     source_id = int(row.get("example_id", 0))
     variants = []
 
@@ -556,32 +584,33 @@ def _permuted_target_position_rows(row, *, candidate_count, max_sequence_tokens,
         new_ids.extend(new_filler)
         new_ids.extend(suffix)
         shift = new_query_position - original_query_position
-        variants.append({
-            **row,
-            "input_ids": new_ids,
-            "query_position": new_query_position,
-            "value_positions": new_value_positions,
-            "target_index": target_position,
-            "answer_position": int(row["answer_position"]) + shift,
-            "_position_probe_source_id": source_id,
-            "_position_probe_original_target_position": original_target,
-            "_position_probe_target_position": target_position,
-            "_position_probe_delay_tokens": delay,
-        })
+        variants.append(
+            {
+                **row,
+                "input_ids": new_ids,
+                "query_position": new_query_position,
+                "value_positions": new_value_positions,
+                "target_index": target_position,
+                "answer_position": int(row["answer_position"]) + shift,
+                "_position_probe_source_id": source_id,
+                "_position_probe_original_target_position": original_target,
+                "_position_probe_target_position": target_position,
+                "_position_probe_delay_tokens": delay,
+            }
+        )
         if len(new_ids) > max_sequence_tokens:
             raise AssertionError("counterfactual length validation was inconsistent")
     return variants
 
 
-def _shift_position_zero_after_bos(row, *, candidate_count, shift_tokens,
-                                   max_sequence_tokens):
+def _shift_position_zero_after_bos(row, *, candidate_count, shift_tokens, max_sequence_tokens):
     """Shift all bindings right without changing their order or target delay."""
     if shift_tokens <= 0:
         return None
     ids = list(row["input_ids"])
     pair_end = 1 + 4 * candidate_count
     query_position = int(row["query_position"])
-    filler = ids[pair_end:query_position - 1]
+    filler = ids[pair_end : query_position - 1]
     if len(filler) < shift_tokens:
         raise ValueError("not enough filler tokens to construct the BOS-prefix control")
     new_ids = [ids[0], *filler[:shift_tokens], *ids[1:]]
@@ -603,10 +632,10 @@ def _prepend_dummy_binding(row, *, candidate_count, max_sequence_tokens):
     value_positions = [int(position) for position in row["value_positions"]]
     pair_end = 1 + 4 * candidate_count
     query_position = int(row["query_position"])
-    filler = ids[pair_end:query_position - 1]
+    filler = ids[pair_end : query_position - 1]
     if len(filler) < 2:
         raise ValueError("not enough filler tokens to construct the dummy-binding control")
-    first_pair = ids[value_positions[0] - 3:value_positions[0] + 1]
+    first_pair = ids[value_positions[0] - 3 : value_positions[0] + 1]
     dummy_pair = [first_pair[0], filler[0], first_pair[2], filler[1]]
     new_ids = [ids[0], *dummy_pair, *ids[1:]]
     if len(new_ids) > max_sequence_tokens:
@@ -621,9 +650,19 @@ def _prepend_dummy_binding(row, *, candidate_count, max_sequence_tokens):
     }
 
 
-def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
-                                   max_sequence_tokens, device, batch_size, seed,
-                                   probe_examples, prefix_shift_tokens):
+def _evaluate_paired_position_probe(
+    model,
+    collator,
+    rows,
+    *,
+    candidate_count,
+    max_sequence_tokens,
+    device,
+    batch_size,
+    seed,
+    probe_examples,
+    prefix_shift_tokens,
+):
     if probe_examples == 0:
         return {"enabled": False}
 
@@ -635,8 +674,10 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
         if source_count >= probe_examples:
             break
         row_variants = _permuted_target_position_rows(
-            row, candidate_count=candidate_count,
-            max_sequence_tokens=max_sequence_tokens, seed=seed,
+            row,
+            candidate_count=candidate_count,
+            max_sequence_tokens=max_sequence_tokens,
+            seed=seed,
         )
         if not row_variants:
             skipped_context += 1
@@ -657,7 +698,7 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
     original_position_by_source = {}
     workspace_diag_batches = []
     for start in range(0, len(variants), batch_size):
-        chunk = variants[start:start + batch_size]
+        chunk = variants[start : start + batch_size]
         features = _features_with_query_trace(model, collator, chunk, device)
         _attach_workspace_token_metrics(model, features, chunk)
         workspace_diag_batches.append(_workspace_diagnostics(model))
@@ -667,9 +708,9 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
         for batch_index, (variant, metrics) in enumerate(zip(chunk, part["per_example"])):
             source_id = variant["_position_probe_source_id"]
             target_position = variant["_position_probe_target_position"]
-            original_position_by_source[source_id] = (
-                variant["_position_probe_original_target_position"]
-            )
+            original_position_by_source[source_id] = variant[
+                "_position_probe_original_target_position"
+            ]
             metrics["_readout_vector"] = readouts[batch_index].clone()
             metrics["_target_hidden_vector"] = candidate_states[
                 batch_index, target_position
@@ -705,114 +746,121 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
                 float(current["candidate_correct"]) - float(original["candidate_correct"])
             )
             paired_nll_delta.append(current["candidate_nll"] - original["candidate_nll"])
-            paired_target_cosine_delta.append(
-                current["target_cosine"] - original["target_cosine"]
-            )
+            paired_target_cosine_delta.append(current["target_cosine"] - original["target_cosine"])
             paired_best_distractor_cosine_delta.append(
                 current["best_distractor_cosine"] - original["best_distractor_cosine"]
             )
             paired_cosine_margin_delta.append(
-                current["target_vs_best_cosine_margin"]
-                - original["target_vs_best_cosine_margin"]
+                current["target_vs_best_cosine_margin"] - original["target_vs_best_cosine_margin"]
             )
             original_readout = original["_readout_vector"]
             original_target_state = original["_target_hidden_vector"]
             moved_readout = current["_readout_vector"]
             moved_target_state = current["_target_hidden_vector"]
-            cosine_original = float(F.cosine_similarity(
-                original_readout, original_target_state, dim=0
-            ).item())
-            cosine_readout_moved = float(F.cosine_similarity(
-                moved_readout, original_target_state, dim=0
-            ).item())
-            cosine_target_moved = float(F.cosine_similarity(
-                original_readout, moved_target_state, dim=0
-            ).item())
-            cosine_both_moved = float(F.cosine_similarity(
-                moved_readout, moved_target_state, dim=0
-            ).item())
-            readout_cosine_to_original.append(float(F.cosine_similarity(
-                moved_readout, original_readout, dim=0
-            ).item()))
-            target_state_cosine_to_original.append(float(F.cosine_similarity(
-                moved_target_state, original_target_state, dim=0
-            ).item()))
+            cosine_original = float(
+                F.cosine_similarity(original_readout, original_target_state, dim=0).item()
+            )
+            cosine_readout_moved = float(
+                F.cosine_similarity(moved_readout, original_target_state, dim=0).item()
+            )
+            cosine_target_moved = float(
+                F.cosine_similarity(original_readout, moved_target_state, dim=0).item()
+            )
+            cosine_both_moved = float(
+                F.cosine_similarity(moved_readout, moved_target_state, dim=0).item()
+            )
+            readout_cosine_to_original.append(
+                float(F.cosine_similarity(moved_readout, original_readout, dim=0).item())
+            )
+            target_state_cosine_to_original.append(
+                float(F.cosine_similarity(moved_target_state, original_target_state, dim=0).item())
+            )
             readout_only_cosine_delta.append(cosine_readout_moved - cosine_original)
             target_state_only_cosine_delta.append(cosine_target_moved - cosine_original)
             readout_target_interaction.append(
                 cosine_both_moved - cosine_readout_moved - cosine_target_moved + cosine_original
             )
-        position_summaries.append({
-            "target_pair_order_position": position,
-            "examples": count,
-            "candidate_accuracy": sum(correct) / denominator,
-            "candidate_nll": sum(nll) / denominator,
-            "target_margin": sum(margins) / denominator,
-            "target_cosine": sum(row["target_cosine"] for _, row in position_rows) / denominator,
-            "mean_distractor_cosine": sum(
-                row["mean_distractor_cosine"] for _, row in position_rows
-            ) / denominator,
-            "best_distractor_cosine": sum(
-                row["best_distractor_cosine"] for _, row in position_rows
-            ) / denominator,
-            "target_vs_best_cosine_margin": sum(
-                row["target_vs_best_cosine_margin"] for _, row in position_rows
-            ) / denominator,
-            "paired_accuracy_delta_vs_original_position": (
-                sum(paired_accuracy_delta) / denominator
-            ),
-            "paired_nll_delta_vs_original_position": sum(paired_nll_delta) / denominator,
-            "paired_target_cosine_delta_vs_original_position": (
-                sum(paired_target_cosine_delta) / denominator
-            ),
-            "paired_best_distractor_cosine_delta_vs_original_position": (
-                sum(paired_best_distractor_cosine_delta) / denominator
-            ),
-            "paired_cosine_margin_delta_vs_original_position": (
-                sum(paired_cosine_margin_delta) / denominator
-            ),
-            "readout_cosine_to_original_readout": (
-                sum(readout_cosine_to_original) / denominator
-            ),
-            "target_state_cosine_to_original_target_state": (
-                sum(target_state_cosine_to_original) / denominator
-            ),
-            "cross_swap_readout_only_cosine_delta": (
-                sum(readout_only_cosine_delta) / denominator
-            ),
-            "cross_swap_target_state_only_cosine_delta": (
-                sum(target_state_only_cosine_delta) / denominator
-            ),
-            "cross_swap_readout_target_interaction": (
-                sum(readout_target_interaction) / denominator
-            ),
-            **{
-                key: sum(row[key] for _, row in position_rows if key in row)
-                / max(1, sum(key in row for _, row in position_rows))
-                for key in (
-                    "target_write_update_sum", "target_write_weight_entropy",
-                    "target_write_top_update", "query_read_entropy",
-                    "query_read_max_probability", "target_write_read_overlap",
-                    "query_read_mass_on_target_write_top_slot",
-                    "query_readout_reconstruction_cosine",
-                    "query_readout_reconstruction_rmse",
+        position_summaries.append(
+            {
+                "target_pair_order_position": position,
+                "examples": count,
+                "candidate_accuracy": sum(correct) / denominator,
+                "candidate_nll": sum(nll) / denominator,
+                "target_margin": sum(margins) / denominator,
+                "target_cosine": sum(row["target_cosine"] for _, row in position_rows)
+                / denominator,
+                "mean_distractor_cosine": sum(
+                    row["mean_distractor_cosine"] for _, row in position_rows
                 )
-                if any(key in row for _, row in position_rows)
-            },
-            "target_write_read_top_slot_agreement_rate": (
-                sum(
-                    row["target_write_read_top_slot_agreement"]
-                    for _, row in position_rows
-                ) / max(1, sum(
-                    "target_write_read_top_slot_agreement" in row
-                    for _, row in position_rows
-                ))
-                if any(
-                    "target_write_read_top_slot_agreement" in row
-                    for _, row in position_rows
-                ) else None
-            ),
-        })
+                / denominator,
+                "best_distractor_cosine": sum(
+                    row["best_distractor_cosine"] for _, row in position_rows
+                )
+                / denominator,
+                "target_vs_best_cosine_margin": sum(
+                    row["target_vs_best_cosine_margin"] for _, row in position_rows
+                )
+                / denominator,
+                "paired_accuracy_delta_vs_original_position": (
+                    sum(paired_accuracy_delta) / denominator
+                ),
+                "paired_nll_delta_vs_original_position": sum(paired_nll_delta) / denominator,
+                "paired_target_cosine_delta_vs_original_position": (
+                    sum(paired_target_cosine_delta) / denominator
+                ),
+                "paired_best_distractor_cosine_delta_vs_original_position": (
+                    sum(paired_best_distractor_cosine_delta) / denominator
+                ),
+                "paired_cosine_margin_delta_vs_original_position": (
+                    sum(paired_cosine_margin_delta) / denominator
+                ),
+                "readout_cosine_to_original_readout": (
+                    sum(readout_cosine_to_original) / denominator
+                ),
+                "target_state_cosine_to_original_target_state": (
+                    sum(target_state_cosine_to_original) / denominator
+                ),
+                "cross_swap_readout_only_cosine_delta": (
+                    sum(readout_only_cosine_delta) / denominator
+                ),
+                "cross_swap_target_state_only_cosine_delta": (
+                    sum(target_state_only_cosine_delta) / denominator
+                ),
+                "cross_swap_readout_target_interaction": (
+                    sum(readout_target_interaction) / denominator
+                ),
+                **{
+                    key: sum(row[key] for _, row in position_rows if key in row)
+                    / max(1, sum(key in row for _, row in position_rows))
+                    for key in (
+                        "target_write_update_sum",
+                        "target_write_weight_entropy",
+                        "target_write_top_update",
+                        "query_read_entropy",
+                        "query_read_max_probability",
+                        "target_write_read_overlap",
+                        "query_read_mass_on_target_write_top_slot",
+                        "query_readout_reconstruction_cosine",
+                        "query_readout_reconstruction_rmse",
+                    )
+                    if any(key in row for _, row in position_rows)
+                },
+                "target_write_read_top_slot_agreement_rate": (
+                    sum(row["target_write_read_top_slot_agreement"] for _, row in position_rows)
+                    / max(
+                        1,
+                        sum(
+                            "target_write_read_top_slot_agreement" in row
+                            for _, row in position_rows
+                        ),
+                    )
+                    if any(
+                        "target_write_read_top_slot_agreement" in row for _, row in position_rows
+                    )
+                    else None
+                ),
+            }
+        )
 
     prefix_variants = []
     prefix_baselines = {}
@@ -820,7 +868,8 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
     if prefix_shift_tokens > 0:
         for source_id, row in position_zero_rows.items():
             shifted = _shift_position_zero_after_bos(
-                row, candidate_count=candidate_count,
+                row,
+                candidate_count=candidate_count,
                 shift_tokens=prefix_shift_tokens,
                 max_sequence_tokens=max_sequence_tokens,
             )
@@ -833,32 +882,34 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
     prefix_metrics = []
     prefix_workspace_diag_batches = []
     for start in range(0, len(prefix_variants), batch_size):
-        chunk = prefix_variants[start:start + batch_size]
+        chunk = prefix_variants[start : start + batch_size]
         features = _features_with_query_trace(model, collator, chunk, device)
         _attach_workspace_token_metrics(model, features, chunk)
         prefix_workspace_diag_batches.append(_workspace_diagnostics(model))
         part = _batch_metrics(features, "full")
         for variant, metrics in zip(chunk, part["per_example"]):
             baseline = prefix_baselines[variant["_position_probe_source_id"]]
-            prefix_metrics.append({
-                "baseline_correct": bool(baseline["candidate_correct"]),
-                "prefix_correct": bool(metrics["candidate_correct"]),
-                "baseline_nll": baseline["candidate_nll"],
-                "prefix_nll": metrics["candidate_nll"],
-                "baseline_target_cosine": baseline["target_cosine"],
-                "prefix_target_cosine": metrics["target_cosine"],
-                "accuracy_delta": float(metrics["candidate_correct"])
+            prefix_metrics.append(
+                {
+                    "baseline_correct": bool(baseline["candidate_correct"]),
+                    "prefix_correct": bool(metrics["candidate_correct"]),
+                    "baseline_nll": baseline["candidate_nll"],
+                    "prefix_nll": metrics["candidate_nll"],
+                    "baseline_target_cosine": baseline["target_cosine"],
+                    "prefix_target_cosine": metrics["target_cosine"],
+                    "accuracy_delta": float(metrics["candidate_correct"])
                     - float(baseline["candidate_correct"]),
-                "nll_delta": metrics["candidate_nll"] - baseline["candidate_nll"],
-                "target_cosine_delta": metrics["target_cosine"] - baseline["target_cosine"],
-                "best_distractor_cosine_delta": (
-                    metrics["best_distractor_cosine"] - baseline["best_distractor_cosine"]
-                ),
-                "cosine_margin_delta": (
-                    metrics["target_vs_best_cosine_margin"]
-                    - baseline["target_vs_best_cosine_margin"]
-                ),
-            })
+                    "nll_delta": metrics["candidate_nll"] - baseline["candidate_nll"],
+                    "target_cosine_delta": metrics["target_cosine"] - baseline["target_cosine"],
+                    "best_distractor_cosine_delta": (
+                        metrics["best_distractor_cosine"] - baseline["best_distractor_cosine"]
+                    ),
+                    "cosine_margin_delta": (
+                        metrics["target_vs_best_cosine_margin"]
+                        - baseline["target_vs_best_cosine_margin"]
+                    ),
+                }
+            )
 
     prefix_denominator = max(1, len(prefix_metrics))
     bos_prefix_control = {
@@ -869,47 +920,58 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
         "control": "target remains at pair-order position 0; all bindings and target-to-query delay are unchanged; first binding is shifted later in absolute token position",
         "unshifted_position_zero_candidate_accuracy": (
             sum(row["baseline_correct"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "prefix_shifted_candidate_accuracy": (
             sum(row["prefix_correct"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "unshifted_position_zero_candidate_nll": (
             sum(row["baseline_nll"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "prefix_shifted_candidate_nll": (
             sum(row["prefix_nll"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "unshifted_position_zero_target_cosine": (
             sum(row["baseline_target_cosine"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "prefix_shifted_target_cosine": (
             sum(row["prefix_target_cosine"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "paired_accuracy_delta_vs_unshifted_position_zero": (
             sum(row["accuracy_delta"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "paired_nll_delta_vs_unshifted_position_zero": (
             sum(row["nll_delta"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "paired_target_cosine_delta_vs_unshifted_position_zero": (
             sum(row["target_cosine_delta"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "paired_best_distractor_cosine_delta_vs_unshifted_position_zero": (
             sum(row["best_distractor_cosine_delta"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "paired_cosine_margin_delta_vs_unshifted_position_zero": (
             sum(row["cosine_margin_delta"] for row in prefix_metrics) / prefix_denominator
-            if prefix_metrics else None
+            if prefix_metrics
+            else None
         ),
         "workspace_diagnostics": _average_diagnostics(prefix_workspace_diag_batches),
     }
@@ -919,7 +981,8 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
     dummy_skipped_context = 0
     for source_id, row in position_zero_rows.items():
         dummy = _prepend_dummy_binding(
-            row, candidate_count=candidate_count,
+            row,
+            candidate_count=candidate_count,
             max_sequence_tokens=max_sequence_tokens,
         )
         if dummy is None:
@@ -931,32 +994,34 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
     dummy_metrics = []
     dummy_workspace_diag_batches = []
     for start in range(0, len(dummy_variants), batch_size):
-        chunk = dummy_variants[start:start + batch_size]
+        chunk = dummy_variants[start : start + batch_size]
         features = _features_with_query_trace(model, collator, chunk, device)
         _attach_workspace_token_metrics(model, features, chunk)
         dummy_workspace_diag_batches.append(_workspace_diagnostics(model))
         part = _batch_metrics(features, "full")
         for variant, metrics in zip(chunk, part["per_example"]):
             baseline = dummy_baselines[variant["_position_probe_source_id"]]
-            dummy_metrics.append({
-                "baseline_correct": bool(baseline["candidate_correct"]),
-                "dummy_correct": bool(metrics["candidate_correct"]),
-                "baseline_nll": baseline["candidate_nll"],
-                "dummy_nll": metrics["candidate_nll"],
-                "baseline_target_cosine": baseline["target_cosine"],
-                "dummy_target_cosine": metrics["target_cosine"],
-                "accuracy_delta": float(metrics["candidate_correct"])
+            dummy_metrics.append(
+                {
+                    "baseline_correct": bool(baseline["candidate_correct"]),
+                    "dummy_correct": bool(metrics["candidate_correct"]),
+                    "baseline_nll": baseline["candidate_nll"],
+                    "dummy_nll": metrics["candidate_nll"],
+                    "baseline_target_cosine": baseline["target_cosine"],
+                    "dummy_target_cosine": metrics["target_cosine"],
+                    "accuracy_delta": float(metrics["candidate_correct"])
                     - float(baseline["candidate_correct"]),
-                "nll_delta": metrics["candidate_nll"] - baseline["candidate_nll"],
-                "target_cosine_delta": metrics["target_cosine"] - baseline["target_cosine"],
-                "best_distractor_cosine_delta": (
-                    metrics["best_distractor_cosine"] - baseline["best_distractor_cosine"]
-                ),
-                "cosine_margin_delta": (
-                    metrics["target_vs_best_cosine_margin"]
-                    - baseline["target_vs_best_cosine_margin"]
-                ),
-            })
+                    "nll_delta": metrics["candidate_nll"] - baseline["candidate_nll"],
+                    "target_cosine_delta": metrics["target_cosine"] - baseline["target_cosine"],
+                    "best_distractor_cosine_delta": (
+                        metrics["best_distractor_cosine"] - baseline["best_distractor_cosine"]
+                    ),
+                    "cosine_margin_delta": (
+                        metrics["target_vs_best_cosine_margin"]
+                        - baseline["target_vs_best_cosine_margin"]
+                    ),
+                }
+            )
 
     dummy_denominator = max(1, len(dummy_metrics))
     dummy_binding_control = {
@@ -966,47 +1031,58 @@ def _evaluate_paired_position_probe(model, collator, rows, *, candidate_count,
         "control": "prepend one valid four-token memory record using two non-candidate filler tokens; real bindings retain order and target-to-query delay; target remains candidate position 0",
         "unshifted_position_zero_candidate_accuracy": (
             sum(row["baseline_correct"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "dummy_prefix_candidate_accuracy": (
             sum(row["dummy_correct"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "unshifted_position_zero_candidate_nll": (
             sum(row["baseline_nll"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "dummy_prefix_candidate_nll": (
             sum(row["dummy_nll"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "unshifted_position_zero_target_cosine": (
             sum(row["baseline_target_cosine"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "dummy_prefix_target_cosine": (
             sum(row["dummy_target_cosine"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "paired_accuracy_delta_vs_unshifted_position_zero": (
             sum(row["accuracy_delta"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "paired_nll_delta_vs_unshifted_position_zero": (
             sum(row["nll_delta"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "paired_target_cosine_delta_vs_unshifted_position_zero": (
             sum(row["target_cosine_delta"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "paired_best_distractor_cosine_delta_vs_unshifted_position_zero": (
             sum(row["best_distractor_cosine_delta"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "paired_cosine_margin_delta_vs_unshifted_position_zero": (
             sum(row["cosine_margin_delta"] for row in dummy_metrics) / dummy_denominator
-            if dummy_metrics else None
+            if dummy_metrics
+            else None
         ),
         "workspace_diagnostics": _average_diagnostics(dummy_workspace_diag_batches),
     }
@@ -1038,21 +1114,32 @@ def main():
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--eval-examples", type=int, default=1024)
     parser.add_argument(
-        "--position-probe-examples", type=int, default=256,
+        "--position-probe-examples",
+        type=int,
+        default=256,
         help="source examples for the paired all-position counterfactual probe; 0 disables it",
     )
     parser.add_argument(
-        "--prefix-shift-tokens", type=int, default=4,
+        "--prefix-shift-tokens",
+        type=int,
+        default=4,
         help="also shift position-zero bindings by this many tokens after BOS; 0 disables",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
-        "--delay-bin-edges", type=int, nargs="+", default=[256, 400, 550, 700, 850, 1024],
+        "--delay-bin-edges",
+        type=int,
+        nargs="+",
+        default=[256, 400, 550, 700, 850, 1024],
         help="increasing delay_tokens edges; bins are left-closed/right-open, except the last",
     )
     args = parser.parse_args()
-    if (args.batch_size < 2 or args.eval_examples < 1
-            or args.position_probe_examples < 0 or args.prefix_shift_tokens < 0):
+    if (
+        args.batch_size < 2
+        or args.eval_examples < 1
+        or args.position_probe_examples < 0
+        or args.prefix_shift_tokens < 0
+    ):
         raise SystemExit(
             "batch size must be >=2, eval examples positive, and probe/shift values nonnegative"
         )
@@ -1072,9 +1159,7 @@ def main():
     if workspace is not None:
         workspace.capture_token_diagnostics = True
     collator = LanguageCollator(tokenizer, max_length=config.max_sequence_tokens)
-    stream = JsonlBatchStream(
-        [test_path], batch_size=args.batch_size, seed=args.seed, split="test"
-    )
+    stream = JsonlBatchStream([test_path], batch_size=args.batch_size, seed=args.seed, split="test")
     if args.eval_examples > stream.split_row_count:
         raise SystemExit(
             f"requested {args.eval_examples} eval examples, but test split has "
@@ -1112,9 +1197,7 @@ def main():
     ]
     condition_parts = {}
     for condition in condition_names:
-        parts = [
-            _batch_metrics(features, condition) for features in batches
-        ]
+        parts = [_batch_metrics(features, condition) for features in batches]
         condition_parts[condition] = parts
         conditions[condition] = _combine(parts)
         conditions[condition]["by_delay_tokens"] = _combine_by_delay(
@@ -1134,7 +1217,9 @@ def main():
         for features in batches
     ) / max(1, native_lm_count)
     position_probe = _evaluate_paired_position_probe(
-        model, collator, eval_rows,
+        model,
+        collator,
+        eval_rows,
         candidate_count=batches[0]["candidate_count"],
         max_sequence_tokens=config.max_sequence_tokens,
         device=device,

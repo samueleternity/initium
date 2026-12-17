@@ -13,8 +13,8 @@ import json
 from pathlib import Path
 
 import torch
-from torch import nn
 import torch.nn.functional as F
+from torch import nn
 
 from initium.data.language.batch_stream import JsonlBatchStream
 from initium.data.language.probe_workspace_kv_decoder import (
@@ -106,9 +106,7 @@ def _evaluate_decoder(decoder, feature_batches, class_token_ids, condition):
         candidate_labels = _class_indices(candidate_ids, class_token_ids)
         candidate_hidden = features["candidates"]["contextual_hidden"]
         contextual_logits = decoder(candidate_hidden.reshape(-1, candidate_hidden.shape[-1]))
-        contextual_parts.append(
-            _metrics(contextual_logits, candidate_labels.reshape(-1))
-        )
+        contextual_parts.append(_metrics(contextual_logits, candidate_labels.reshape(-1)))
 
         readout = features["readout"]
         if condition == "zero_readout":
@@ -131,8 +129,12 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--tokenizer-path", type=Path, required=True)
     parser.add_argument("--workspace-kv-data-dir", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True,
-                        help="JSON report path; a sibling .pt file stores decoder weights")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="JSON report path; a sibling .pt file stores decoder weights",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--train-steps", type=int, default=2000)
@@ -151,7 +153,9 @@ def main():
     train_path = args.workspace_kv_data_dir / "train.jsonl.gz"
     test_path = args.workspace_kv_data_dir / "test.jsonl.gz"
     if not train_path.is_file() or not test_path.is_file():
-        raise SystemExit("workspace KV data directory must contain train.jsonl.gz and test.jsonl.gz")
+        raise SystemExit(
+            "workspace KV data directory must contain train.jsonl.gz and test.jsonl.gz"
+        )
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
@@ -161,6 +165,7 @@ def main():
         args.checkpoint, args.tokenizer_path, device
     )
     from initium.data.language.collators import LanguageCollator
+
     collator = LanguageCollator(tokenizer, max_length=config.max_sequence_tokens)
     train_stream = JsonlBatchStream(
         [train_path], batch_size=args.batch_size, seed=args.seed, split="train"
@@ -180,21 +185,22 @@ def main():
     optimizer = torch.optim.AdamW(decoder.parameters(), lr=args.learning_rate)
     decoder.train()
     for step in range(1, args.train_steps + 1):
-        features = first_features if step == 1 else _features(
-            model, collator, train_stream.next_batch(), device
+        features = (
+            first_features
+            if step == 1
+            else _features(model, collator, train_stream.next_batch(), device)
         )
         labels = _class_indices(features["candidate_ids"], class_token_ids).reshape(-1)
-        states = features["candidates"]["contextual_hidden"].reshape(
-            -1, config.hidden_size
-        )
+        states = features["candidates"]["contextual_hidden"].reshape(-1, config.hidden_size)
         logits = decoder(states)
         loss = F.cross_entropy(logits.float(), labels)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         optimizer.step()
         if step == 1 or step % 100 == 0 or step == args.train_steps:
-            print(f"decoder_step={step} contextual_value_nll={float(loss.detach()):.5f}",
-                  flush=True)
+            print(
+                f"decoder_step={step} contextual_value_nll={float(loss.detach()):.5f}", flush=True
+            )
 
     test_stream = JsonlBatchStream(
         [test_path], batch_size=args.batch_size, seed=args.seed + 1, split="test"
@@ -232,8 +238,10 @@ def main():
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    torch.save({"decoder": decoder.state_dict(), "value_token_ids": class_token_ids.cpu()},
-               args.output.with_suffix(".pt"))
+    torch.save(
+        {"decoder": decoder.state_dict(), "value_token_ids": class_token_ids.cpu()},
+        args.output.with_suffix(".pt"),
+    )
     print(json.dumps(report, indent=2), flush=True)
 
 

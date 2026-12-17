@@ -25,14 +25,14 @@ def _split_paths(manifest: dict, root: Path):
     if token_format == "uint16-little-endian-flat-v1":
         packed = manifest.get("packed_tokens", {})
         return token_format, {
-            split: [root / packed[split]] for split in ("train", "validation")
-            if split in packed
+            split: [root / packed[split]] for split in ("train", "validation") if split in packed
         }
     if token_format == "jsonl":
         shards = manifest.get("shards", {})
         return token_format, {
             split: [root / path for path in shards.get(split, [])]
-            for split in ("train", "validation") if shards.get(split)
+            for split in ("train", "validation")
+            if shards.get(split)
         }
     raise ValueError(f"unsupported corpus token format {token_format!r}")
 
@@ -42,9 +42,7 @@ def main():
     checkpoint_path = args.checkpoint.resolve()
     manifest_path = args.corpus_manifest.resolve()
     tokenizer_path = args.tokenizer_path.resolve()
-    payload = torch.load(
-        checkpoint_path, map_location="cpu", weights_only=False
-    )
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if payload.get("schema_version") != 1:
         raise ValueError("unsupported language checkpoint schema")
     config = payload.get("config", {})
@@ -84,9 +82,7 @@ def main():
     saved_train_hashes = input_hashes.get("text")
     saved_validation_hashes = config.get("validation_text_hashes")
     actual_train_hashes = [file_sha256(path) for path in split_paths.get("train", [])]
-    actual_validation_hashes = [
-        file_sha256(path) for path in split_paths.get("validation", [])
-    ]
+    actual_validation_hashes = [file_sha256(path) for path in split_paths.get("validation", [])]
     checks["text_data"] = {
         "format": token_format,
         "train_paths": [str(path) for path in split_paths.get("train", [])],
@@ -94,11 +90,13 @@ def main():
         "saved_train_sha256": saved_train_hashes,
         "current_train_sha256": actual_train_hashes,
         "train_match": saved_train_hashes == actual_train_hashes
-        if saved_train_hashes is not None else None,
+        if saved_train_hashes is not None
+        else None,
         "saved_validation_sha256": saved_validation_hashes,
         "current_validation_sha256": actual_validation_hashes,
         "validation_match": saved_validation_hashes == actual_validation_hashes
-        if saved_validation_hashes is not None else None,
+        if saved_validation_hashes is not None
+        else None,
     }
     if saved_train_hashes is None or saved_validation_hashes is None:
         mismatches.append("checkpoint does not record both text split hashes")

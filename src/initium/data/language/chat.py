@@ -9,10 +9,9 @@ does not imply a separately trained planning head.
 from __future__ import annotations
 
 import argparse
-from dataclasses import fields
-import json
-from pathlib import Path
 import warnings
+from dataclasses import fields
+from pathlib import Path
 
 import torch
 
@@ -24,21 +23,39 @@ from initium.data.language.tokenizer import load_tokenizer
 
 def _arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, required=True,
-                        help="language checkpoint, best snapshot, or legacy model file")
-    parser.add_argument("--tokenizer-path", type=Path,
-                        help="defaults to the tokenizer path saved in the checkpoint config")
-    parser.add_argument("--config", type=Path,
-                        help="fallback run config for legacy checkpoints without embedded config")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        required=True,
+        help="language checkpoint, best snapshot, or legacy model file",
+    )
+    parser.add_argument(
+        "--tokenizer-path",
+        type=Path,
+        help="defaults to the tokenizer path saved in the checkpoint config",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="fallback run config for legacy checkpoints without embedded config",
+    )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-p", type=float, default=0.95)
-    parser.add_argument("--candidates", type=int, default=1,
-                        help="parallel sampled replies; best mean log-probability is shown")
+    parser.add_argument(
+        "--candidates",
+        type=int,
+        default=1,
+        help="parallel sampled replies; best mean log-probability is shown",
+    )
     parser.add_argument("--system-prompt", default="You are a helpful assistant.")
-    parser.add_argument("--weights", choices=("raw", "ema"), default="ema",
-                        help="EMA is used when available; legacy files fall back to raw")
+    parser.add_argument(
+        "--weights",
+        choices=("raw", "ema"),
+        default="ema",
+        help="EMA is used when available; legacy files fall back to raw",
+    )
     return parser.parse_args()
 
 
@@ -51,9 +68,14 @@ def _config_from_payload(payload, fallback_path):
 
     arch_raw = dict(raw.get("architecture", {}))
     tuple_fields = {
-        "neuromod_combine", "neuromod_groups", "modulation_targets", "modulation_blocks",
-        "workspace_moe_broadcast_blocks", "workspace_broadcast_blocks",
-        "workspace_competition_blocks", "workspace_feedback_broadcast_blocks",
+        "neuromod_combine",
+        "neuromod_groups",
+        "modulation_targets",
+        "modulation_blocks",
+        "workspace_moe_broadcast_blocks",
+        "workspace_broadcast_blocks",
+        "workspace_competition_blocks",
+        "workspace_feedback_broadcast_blocks",
     }
     for key in tuple_fields & arch_raw.keys():
         arch_raw[key] = tuple(arch_raw[key])
@@ -64,14 +86,18 @@ def _config_from_payload(payload, fallback_path):
     valid_arch = {item.name for item in fields(ArchitectureConfig)}
     unknown_arch = set(arch_raw) - valid_arch
     if unknown_arch:
-        warnings.warn(f"ignoring legacy architecture settings: {sorted(unknown_arch)}")
+        warnings.warn(
+            f"ignoring legacy architecture settings: {sorted(unknown_arch)}", stacklevel=2
+        )
         arch_raw = {key: value for key, value in arch_raw.items() if key in valid_arch}
-    root_names = {item.name for item in fields(LanguageRunConfig)
-                  if item.name not in {"architecture", "loss_weights"}}
+    root_names = {
+        item.name
+        for item in fields(LanguageRunConfig)
+        if item.name not in {"architecture", "loss_weights"}
+    }
     root = {key: value for key, value in raw.items() if key in root_names}
     loss_names = {item.name for item in fields(LossWeights)}
-    loss = {key: value for key, value in raw.get("loss_weights", {}).items()
-            if key in loss_names}
+    loss = {key: value for key, value in raw.get("loss_weights", {}).items() if key in loss_names}
     return LanguageRunConfig(
         **root, architecture=ArchitectureConfig(**arch_raw), loss_weights=LossWeights(**loss)
     ), raw
@@ -96,9 +122,19 @@ def _state_dict(payload, weight_kind):
 
 
 class LanguageChat:
-    def __init__(self, model, tokenizer, device, *, max_new_tokens=128,
-                 temperature=0.8, top_p=0.95, candidates=1, system_prompt="",
-                 max_sequence_tokens=2048):
+    def __init__(
+        self,
+        model,
+        tokenizer,
+        device,
+        *,
+        max_new_tokens=128,
+        temperature=0.8,
+        top_p=0.95,
+        candidates=1,
+        system_prompt="",
+        max_sequence_tokens=2048,
+    ):
         self.model = model.eval()
         self.tokenizer = tokenizer
         self.device = torch.device(device)
@@ -112,22 +148,33 @@ class LanguageChat:
         self.pad_id = tokenizer.token_to_id("<pad>")
         self.eos_id = tokenizer.token_to_id("<eos>")
         self.turn_end_id = tokenizer.token_to_id("<turn_end>")
-        self.roles = {role: tokenizer.token_to_id(f"<{role}>")
-                      for role in ("system", "user", "assistant")}
+        self.roles = {
+            role: tokenizer.token_to_id(f"<{role}>") for role in ("system", "user", "assistant")
+        }
 
     def _encoded_prefix(self, pending_user):
         tokens = []
         if self.system_prompt:
-            tokens.extend((self.roles["system"], *self.tokenizer.encode(
-                self.system_prompt, add_special_tokens=False).ids, self.turn_end_id))
+            tokens.extend(
+                (
+                    self.roles["system"],
+                    *self.tokenizer.encode(self.system_prompt, add_special_tokens=False).ids,
+                    self.turn_end_id,
+                )
+            )
         for role, text in (*self.messages, ("user", pending_user)):
-            tokens.extend((self.roles[role], *self.tokenizer.encode(
-                text, add_special_tokens=False).ids, self.turn_end_id))
+            tokens.extend(
+                (
+                    self.roles[role],
+                    *self.tokenizer.encode(text, add_special_tokens=False).ids,
+                    self.turn_end_id,
+                )
+            )
         tokens.append(self.roles["assistant"])
         # Keep the most recent context within the model's trained window.
         limit = self.max_sequence_tokens
         if len(tokens) > limit - 1:
-            tokens = tokens[-(limit - 1):]
+            tokens = tokens[-(limit - 1) :]
         return tokens
 
     @staticmethod
@@ -137,7 +184,7 @@ class LanguageChat:
         lengths = []
         for i, sequence in enumerate(sequences):
             lengths.append(len(sequence))
-            batch[i, :len(sequence)] = torch.as_tensor(sequence, dtype=torch.long, device=device)
+            batch[i, : len(sequence)] = torch.as_tensor(sequence, dtype=torch.long, device=device)
         return batch, lengths
 
     def _sample(self, logits):
@@ -161,7 +208,7 @@ class LanguageChat:
         score_counts = [0] * self.candidates
         finished = [False] * self.candidates
         for _ in range(self.max_new_tokens):
-            inputs = [sequence[-self.max_sequence_tokens:] for sequence in sequences]
+            inputs = [sequence[-self.max_sequence_tokens :] for sequence in sequences]
             batch, lengths = self._pad(inputs, self.pad_id, self.device)
             output = self.model(batch)
             rows = torch.arange(len(sequences), device=self.device)
@@ -181,7 +228,7 @@ class LanguageChat:
 
         ranked = [scores[i] / max(1, score_counts[i]) for i in range(len(sequences))]
         best = max(range(len(ranked)), key=ranked.__getitem__)
-        response_ids = sequences[best][len(prefix):]
+        response_ids = sequences[best][len(prefix) :]
         response = self.tokenizer.decode(response_ids, skip_special_tokens=True).strip()
         self.messages.extend((("user", text), ("assistant", response)))
         return response, ranked[best]
@@ -211,10 +258,14 @@ def main():
     tokenizer = load_tokenizer(tokenizer_path)
     vocab_size = tokenizer.get_vocab_size()
     if vocab_size != config.vocab_size:
-        raise SystemExit(f"checkpoint vocab size {config.vocab_size} != tokenizer size {vocab_size}")
+        raise SystemExit(
+            f"checkpoint vocab size {config.vocab_size} != tokenizer size {vocab_size}"
+        )
 
     model = LanguageWorldModel(
-        vocab_size, hidden_size=config.hidden_size, architecture=config.architecture,
+        vocab_size,
+        hidden_size=config.hidden_size,
+        architecture=config.architecture,
         pad_token_id=tokenizer.token_to_id("<pad>"),
         workspace_kv_direct_answer_head=config.workspace_kv_direct_answer_weight > 0,
     )
@@ -223,21 +274,32 @@ def main():
     if incompatible.missing_keys or incompatible.unexpected_keys:
         warnings.warn(
             "legacy checkpoint loaded non-strictly: "
-            f"missing={incompatible.missing_keys[:8]}, unexpected={incompatible.unexpected_keys[:8]}"
+            f"missing={incompatible.missing_keys[:8]}, unexpected={incompatible.unexpected_keys[:8]}",
+            stacklevel=2,
         )
     device = torch.device(args.device)
     model.to(device=device, dtype=torch.float32)
     model.backbone.workspace_eval_bypass = bool(raw_config.get("workspace_null", False))
-    print(f"Loaded {checkpoint_path.name} (step={payload.get('step', 'unknown')}, "
-          f"weights={kind}, device={device}, blocks={config.architecture.split_graph_num_blocks}).")
+    print(
+        f"Loaded {checkpoint_path.name} (step={payload.get('step', 'unknown')}, "
+        f"weights={kind}, device={device}, blocks={config.architecture.split_graph_num_blocks})."
+    )
     if args.candidates > 1:
-        print(f"Generating {args.candidates} candidate replies in parallel; ranking by mean model log-probability.")
+        print(
+            f"Generating {args.candidates} candidate replies in parallel; ranking by mean model log-probability."
+        )
     del payload
 
     chat = LanguageChat(
-        model, tokenizer, device, max_new_tokens=args.max_new_tokens,
-        temperature=args.temperature, top_p=args.top_p, candidates=args.candidates,
-        system_prompt=args.system_prompt, max_sequence_tokens=config.max_sequence_tokens,
+        model,
+        tokenizer,
+        device,
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        candidates=args.candidates,
+        system_prompt=args.system_prompt,
+        max_sequence_tokens=config.max_sequence_tokens,
     )
     print("Chat ready. Commands: /reset, /quit")
     while True:

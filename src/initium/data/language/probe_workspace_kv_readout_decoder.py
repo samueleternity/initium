@@ -13,7 +13,6 @@ import json
 from pathlib import Path
 
 import torch
-from torch import nn
 import torch.nn.functional as F
 
 from initium.data.language.batch_stream import JsonlBatchStream
@@ -80,8 +79,12 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--tokenizer-path", type=Path, required=True)
     parser.add_argument("--workspace-kv-data-dir", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True,
-                        help="JSON report path; a sibling .pt file stores decoder weights")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="JSON report path; a sibling .pt file stores decoder weights",
+    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--train-steps", type=int, default=2000)
@@ -100,7 +103,9 @@ def main():
     train_path = args.workspace_kv_data_dir / "train.jsonl.gz"
     test_path = args.workspace_kv_data_dir / "test.jsonl.gz"
     if not train_path.is_file() or not test_path.is_file():
-        raise SystemExit("workspace KV data directory must contain train.jsonl.gz and test.jsonl.gz")
+        raise SystemExit(
+            "workspace KV data directory must contain train.jsonl.gz and test.jsonl.gz"
+        )
 
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
@@ -110,6 +115,7 @@ def main():
         args.checkpoint, args.tokenizer_path, device
     )
     from initium.data.language.collators import LanguageCollator
+
     collator = LanguageCollator(tokenizer, max_length=config.max_sequence_tokens)
     train_stream = JsonlBatchStream(
         [train_path], batch_size=args.batch_size, seed=args.seed, split="train"
@@ -133,13 +139,13 @@ def main():
     readout_decoder.train()
     context_decoder.train()
     for step in range(1, args.train_steps + 1):
-        features = first_features if step == 1 else _features(
-            model, collator, train_stream.next_batch(), device
+        features = (
+            first_features
+            if step == 1
+            else _features(model, collator, train_stream.next_batch(), device)
         )
         answer_labels = _class_indices(features["answer_token_ids"], class_token_ids)
-        readout_loss = F.cross_entropy(
-            readout_decoder(features["readout"]).float(), answer_labels
-        )
+        readout_loss = F.cross_entropy(readout_decoder(features["readout"]).float(), answer_labels)
         candidate_labels = _class_indices(features["candidate_ids"], class_token_ids)
         contextual = features["candidates"]["contextual_hidden"]
         context_logits = context_decoder(contextual.reshape(-1, config.hidden_size))
@@ -199,11 +205,14 @@ def main():
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    torch.save({
-        "readout_decoder": readout_decoder.state_dict(),
-        "contextual_decoder": context_decoder.state_dict(),
-        "value_token_ids": class_token_ids.cpu(),
-    }, args.output.with_suffix(".pt"))
+    torch.save(
+        {
+            "readout_decoder": readout_decoder.state_dict(),
+            "contextual_decoder": context_decoder.state_dict(),
+            "value_token_ids": class_token_ids.cpu(),
+        },
+        args.output.with_suffix(".pt"),
+    )
     print(json.dumps(report, indent=2), flush=True)
 
 

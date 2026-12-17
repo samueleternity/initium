@@ -21,8 +21,12 @@ def read_dialogues(path: str | Path):
                 raise ValueError(f"invalid roles or empty conversation at {path}:{line_no}")
             if any(not t.content.strip() for t in turns):
                 raise ValueError(f"empty turn at {path}:{line_no}")
-            yield Dialogue(str(raw["conversation_id"]), turns, raw.get("split", "train"),
-                           raw.get("metadata", {}))
+            yield Dialogue(
+                str(raw["conversation_id"]),
+                turns,
+                raw.get("split", "train"),
+                raw.get("metadata", {}),
+            )
 
 
 def encode_dialogue(dialogue: Dialogue, tokenizer, *, include_prior_assistant: bool = True):

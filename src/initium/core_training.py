@@ -4359,9 +4359,7 @@ def run(
             modulation_alphas=modulation_alphas,
             modulation_lambda=modulation_lambda,
             modulation_temporal_lambda=modulation_temporal_lambda,
-            modulation_responsiveness_max_log_gain=(
-                modulation_responsiveness_max_log_gain
-            ),
+            modulation_responsiveness_max_log_gain=(modulation_responsiveness_max_log_gain),
             modulation_responsiveness_lambda=modulation_responsiveness_lambda,
             modulation_meta_responsiveness=nm_responsiveness_enabled,
             workspace_entity_keyed_writes=workspace_entity_keyed_writes,
@@ -10309,8 +10307,12 @@ if __name__ == "__main__":
     parser.add_argument("--neuromod-range", type=float, default=2.0)
     parser.add_argument("--neuromod-every", type=int, default=50)
     parser.add_argument("--neuromod-slew", type=float, default=0.05)
-    parser.add_argument("--neuromod-clip-rate-threshold", type=float, default=0.95,
-                        help="clipped-step EMA above which LR control treats training as unstable")
+    parser.add_argument(
+        "--neuromod-clip-rate-threshold",
+        type=float,
+        default=0.95,
+        help="clipped-step EMA above which LR control treats training as unstable",
+    )
     parser.add_argument(
         "--neuromod-groups",
         nargs="+",
@@ -13304,9 +13306,7 @@ if __name__ == "__main__":
             },
             modulation_lambda=args.mod_lambda,
             modulation_temporal_lambda=args.mod_temporal_lambda,
-            modulation_responsiveness_max_log_gain=(
-                args.mod_responsiveness_max_log_gain
-            ),
+            modulation_responsiveness_max_log_gain=(args.mod_responsiveness_max_log_gain),
             modulation_responsiveness_lambda=args.mod_responsiveness_lambda,
             modulation_lr_scale=args.mod_lr_scale,
             workspace_probe_loss_weight=args.workspace_probe_loss_weight,

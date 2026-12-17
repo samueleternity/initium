@@ -102,7 +102,9 @@ class ParallelWorkspace(nn.Module):
         self._ignition_eval_random_counter = 0
         if self.Ws is not None:
             nn.init.normal_(self.Ws.weight, mean=0.0, std=0.01)
-            nn.init.constant_(self.Ws.bias, math.log(self.ignition_rate / (1.0 - self.ignition_rate)))
+            nn.init.constant_(
+                self.Ws.bias, math.log(self.ignition_rate / (1.0 - self.ignition_rate))
+            )
         self.broadcast_blocks = tuple(int(b) for b in broadcast_blocks)
         self.recurrent_feedback = bool(recurrent_feedback)
         self.ignition_feedback_only = bool(ignition_feedback_only)
@@ -118,18 +120,16 @@ class ParallelWorkspace(nn.Module):
         # bounded to avoid an unconstrained positive loop.
         self.feedback_gain = 0.1
         self.feedback_broadcast_blocks = tuple(
-            self.broadcast_blocks if feedback_broadcast_blocks is None
+            self.broadcast_blocks
+            if feedback_broadcast_blocks is None
             else (int(b) for b in feedback_broadcast_blocks)
         )
-        if (self.recurrent_feedback
-                and (not self.feedback_broadcast_blocks
-                     or len(set(self.feedback_broadcast_blocks))
-                     != len(self.feedback_broadcast_blocks)
-                     or any(b not in self.broadcast_blocks
-                            for b in self.feedback_broadcast_blocks))):
-            raise ValueError(
-                "feedback broadcast blocks must be a nonempty subset of dense readers"
-            )
+        if self.recurrent_feedback and (
+            not self.feedback_broadcast_blocks
+            or len(set(self.feedback_broadcast_blocks)) != len(self.feedback_broadcast_blocks)
+            or any(b not in self.broadcast_blocks for b in self.feedback_broadcast_blocks)
+        ):
+            raise ValueError("feedback broadcast blocks must be a nonempty subset of dense readers")
         self.reader_conditioned_ignition = bool(reader_conditioned_ignition)
         if self.reader_conditioned_ignition and not (
             self.ignition and self.recurrent_feedback and self.ignition_feedback_only
@@ -153,22 +153,24 @@ class ParallelWorkspace(nn.Module):
         )
         if len(self.competition_blocks) == 1:
             raise ValueError("writer competition requires at least two source blocks")
-        if self.competition_blocks and not 0 <= self.competition_topk <= len(self.competition_blocks):
+        if self.competition_blocks and not 0 <= self.competition_topk <= len(
+            self.competition_blocks
+        ):
             raise ValueError("competition_topk must be zero (soft) or within the source count")
         previous_stage_end = max(self.competition_blocks, default=-1)
         seen_stage_blocks = set(self.competition_blocks)
         for stage in self.intermediate_write_stages:
-            if (len(stage) < 2 or len(set(stage)) != len(stage)
-                    or min(stage) <= previous_stage_end
-                    or any(block in seen_stage_blocks for block in stage)
-                    or (self.competition_topk and self.competition_topk > len(stage))):
+            if (
+                len(stage) < 2
+                or len(set(stage)) != len(stage)
+                or min(stage) <= previous_stage_end
+                or any(block in seen_stage_blocks for block in stage)
+                or (self.competition_topk and self.competition_topk > len(stage))
+            ):
                 raise ValueError("intermediate competition stages must be ordered source groups")
             if not any(block > max(stage) for block in self.broadcast_blocks):
                 raise ValueError("intermediate competition stage has no later reader")
-            if not any(
-                previous_stage_end < block <= max(stage)
-                for block in self.broadcast_blocks
-            ):
+            if not any(previous_stage_end < block <= max(stage) for block in self.broadcast_blocks):
                 raise ValueError("intermediate competition stage has no prior reader")
             previous_stage_end = max(stage)
             seen_stage_blocks.update(stage)
@@ -211,8 +213,7 @@ class ParallelWorkspace(nn.Module):
         self.read_before_write = bool(read_before_write)
         self.readback_prediction_lambda = float(readback_prediction_lambda)
         self.readback_predictor = (
-            nn.Linear(d_model, d_model, bias=False)
-            if self.readback_prediction_lambda > 0 else None
+            nn.Linear(d_model, d_model, bias=False) if self.readback_prediction_lambda > 0 else None
         )
         self.retrieval_lambda = float(retrieval_lambda)
         self.retrieval_mode = retrieval_mode
@@ -223,19 +224,21 @@ class ParallelWorkspace(nn.Module):
         self.retrieval_temperature = float(retrieval_temperature)
         self.retrieval_query = (
             nn.Linear(d_model + (32 if retrieval_mode == "lag" else 0), d_model, bias=False)
-            if self.retrieval_lambda > 0 else None
+            if self.retrieval_lambda > 0
+            else None
         )
         self.retrieval_key = (
-            nn.Linear(d_model, d_model, bias=False)
-            if self.retrieval_lambda > 0 else None
+            nn.Linear(d_model, d_model, bias=False) if self.retrieval_lambda > 0 else None
         )
         self.retrieval_lag_embedding = (
             nn.Embedding(self.retrieval_max_lag + 1, 32)
-            if self.retrieval_lambda > 0 and retrieval_mode == "lag" else None
+            if self.retrieval_lambda > 0 and retrieval_mode == "lag"
+            else None
         )
         self.retrieval_value = (
             nn.Linear(d_model, d_model, bias=False)
-            if self.retrieval_lambda > 0 and retrieval_mode == "key_value" else None
+            if self.retrieval_lambda > 0 and retrieval_mode == "key_value"
+            else None
         )
         self._aux_loss: torch.Tensor | None = None
         self.last_retrieval_readout: torch.Tensor | None = None
@@ -267,10 +270,8 @@ class ParallelWorkspace(nn.Module):
         if not receiver_outputs:
             raise ValueError("recurrent workspace feedback requires reader outputs")
         with torch.autocast(device_type=slots.device.type, enabled=False):
-            receiver_stack = torch.stack(
-                [value.float() for value in receiver_outputs], dim=0
-            )
-            if isinstance(gate, (tuple, list)):
+            receiver_stack = torch.stack([value.float() for value in receiver_outputs], dim=0)
+            if isinstance(gate, tuple | list):
                 reader_gates = torch.stack([value.float() for value in gate], dim=0)
                 weighted_feedback = (receiver_stack * reader_gates.unsqueeze(-1)).sum(0)
                 access = reader_gates.mean(0)
@@ -280,9 +281,7 @@ class ParallelWorkspace(nn.Module):
                 access = gate.float()
             normalized = self.readout_norm(feedback)
             query = self.Wk(normalized)
-            slot_weights = (
-                query @ self.read_keys.t() * self.scale
-            ).softmax(-1)
+            slot_weights = (query @ self.read_keys.t() * self.scale).softmax(-1)
             update = torch.tanh(self.Wv(normalized))
             update = update.unsqueeze(2) * slot_weights.unsqueeze(-1)
             if valid_mask is not None:
@@ -294,7 +293,12 @@ class ParallelWorkspace(nn.Module):
         return refined, feedback, gain
 
     def reader_conditioned_ignition_gate(
-        self, block, reader_input, workspace_message, reader_output, valid_mask=None,
+        self,
+        block,
+        reader_input,
+        workspace_message,
+        reader_output,
+        valid_mask=None,
     ):
         """Predict this reader's second-pass gate from its input, read, and response."""
         if not self.reader_conditioned_ignition:
@@ -315,26 +319,29 @@ class ParallelWorkspace(nn.Module):
             raise ValueError("reader ignition rate loss requires reader probabilities")
         stack = torch.stack(probabilities, dim=0)
         mask = (
-            torch.ones_like(stack[0]) if valid_mask is None
+            torch.ones_like(stack[0])
+            if valid_mask is None
             else valid_mask.to(device=stack.device, dtype=stack.dtype)
         )
-        rate = (stack * mask.unsqueeze(0)).sum() / (
-            mask.sum().clamp_min(1.0) * stack.shape[0]
-        )
+        rate = (stack * mask.unsqueeze(0)).sum() / (mask.sum().clamp_min(1.0) * stack.shape[0])
         if self.training:
             term = self.ignition_lambda * (rate - self.ignition_rate).square()
             self._aux_loss = term if self._aux_loss is None else self._aux_loss + term
         return rate
 
     def _compete_writers(
-        self, h: torch.Tensor, candidates: torch.Tensor, *, expected_sources: int | None = None,
+        self,
+        h: torch.Tensor,
+        candidates: torch.Tensor,
+        *,
+        expected_sources: int | None = None,
     ):
         """Select among block-level writer representations, then pool the winners."""
         if self.competition_query is None or self.competition_key is None:
             raise ValueError("writer candidates were provided without configured competition")
         if candidates.ndim != 4 or candidates.shape[:2] != h.shape[:2]:
             raise ValueError("competition candidates must have shape (batch,time,sources,width)")
-        if (expected_sources is not None and candidates.shape[2] != expected_sources):
+        if expected_sources is not None and candidates.shape[2] != expected_sources:
             raise ValueError("competition candidate count does not match configured source blocks")
         if candidates.shape[2] < 2:
             raise ValueError("writer competition requires at least two candidate sources")
@@ -346,7 +353,7 @@ class ParallelWorkspace(nn.Module):
         if self.competition_topk:
             selected = scores.topk(self.competition_topk, dim=-1).indices
             hard_mask = torch.zeros_like(scores).scatter(-1, selected, 1.0)
-            hard_weights = (soft_weights * hard_mask)
+            hard_weights = soft_weights * hard_mask
             hard_weights = hard_weights / hard_weights.sum(-1, keepdim=True).clamp_min(1e-8)
             weights = hard_weights + soft_weights - soft_weights.detach()
         else:
@@ -386,15 +393,13 @@ class ParallelWorkspace(nn.Module):
             source, source_weights = self._compete_writers(
                 h, competition_sources, expected_sources=expected_sources
             )
-            write_weights = (
-                self.Wk(source) @ self.slot_keys.t() * self.scale
-            ).softmax(-1)
+            write_weights = (self.Wk(source) @ self.slot_keys.t() * self.scale).softmax(-1)
             if self.write_topk:
                 values, indices = write_weights.topk(self.write_topk, dim=-1)
                 write_weights = torch.zeros_like(write_weights).scatter(-1, indices, values)
-                write_weights = write_weights / write_weights.sum(
-                    -1, keepdim=True
-                ).clamp_min(torch.finfo(write_weights.dtype).tiny)
+                write_weights = write_weights / write_weights.sum(-1, keepdim=True).clamp_min(
+                    torch.finfo(write_weights.dtype).tiny
+                )
             update_gate = (torch.sigmoid(self.Wu(h)) * write_weights).clamp(max=0.1)
             if valid_mask is not None:
                 update_gate = update_gate * valid_mask.unsqueeze(-1).to(update_gate.dtype)
@@ -406,12 +411,10 @@ class ParallelWorkspace(nn.Module):
                 effective_decay = effective_decay * (1.0 - prior_gate)
             suffix_decay = torch.ones_like(update_gate)
             for prior_gate, prior_values in reversed(factors):
-                contribution = (
-                    (suffix_decay * prior_gate).unsqueeze(-1)
-                    * prior_values.unsqueeze(2)
-                )
+                contribution = (suffix_decay * prior_gate).unsqueeze(-1) * prior_values.unsqueeze(2)
                 effective_addition = (
-                    contribution if effective_addition is None
+                    contribution
+                    if effective_addition is None
                     else effective_addition + contribution
                 )
                 suffix_decay = suffix_decay * (1.0 - prior_gate)
@@ -424,9 +427,7 @@ class ParallelWorkspace(nn.Module):
             )
             next_state = slot_history[:, -1]
             if self.read_before_write:
-                before_write = torch.cat(
-                    (state.float().unsqueeze(1), slot_history[:, :-1]), dim=1
-                )
+                before_write = torch.cat((state.float().unsqueeze(1), slot_history[:, :-1]), dim=1)
                 visible_slots = self.readout_norm(before_write)
             else:
                 visible_slots = self.readout_norm(slot_history)
@@ -438,7 +439,8 @@ class ParallelWorkspace(nn.Module):
 
             mask = (
                 torch.ones(h.shape[:2], device=h.device, dtype=torch.float32)
-                if valid_mask is None else valid_mask.to(device=h.device, dtype=torch.float32)
+                if valid_mask is None
+                else valid_mask.to(device=h.device, dtype=torch.float32)
             )
             denominator = mask.sum().clamp_min(1.0)
             source_weights = source_weights.detach().float()
@@ -447,19 +449,15 @@ class ParallelWorkspace(nn.Module):
                 source_weights.clamp_min(1e-8) * source_weights.clamp_min(1e-8).log()
             ).sum(-1) / max(math.log(max(source_weights.shape[-1], 2)), 1e-8)
             diagnostics = {
-                "writer_competition_entropy": (
-                    source_entropy * mask
-                ).sum() / denominator,
-                "writer_competition_top_probability": (
-                    source_weights.amax(-1) * mask
-                ).sum() / denominator,
-                "write_gate_mean": (
-                    update_gate.sum(-1) * mask
-                ).sum() / denominator,
+                "writer_competition_entropy": (source_entropy * mask).sum() / denominator,
+                "writer_competition_top_probability": (source_weights.amax(-1) * mask).sum()
+                / denominator,
+                "write_gate_mean": (update_gate.sum(-1) * mask).sum() / denominator,
                 **{
                     f"writer_competition_source_{index}_frequency": (
                         (source_weights.argmax(-1) == index).float() * mask
-                    ).sum() / denominator
+                    ).sum()
+                    / denominator
                     for index in range(source_weights.shape[-1])
                 },
             }
@@ -474,12 +472,11 @@ class ParallelWorkspace(nn.Module):
 
         valid = (
             torch.ones_like(probability, dtype=torch.bool)
-            if valid_mask is None else valid_mask.to(device=probability.device).bool()
+            if valid_mask is None
+            else valid_mask.to(device=probability.device).bool()
         )
         counts = valid.sum(-1)
-        mean_probability = (
-            (probability * valid).sum(-1) / counts.clamp_min(1)
-        )
+        mean_probability = (probability * valid).sum(-1) / counts.clamp_min(1)
         mode = self.ignition_eval_mode
         if mode == "always_open":
             fired = valid.to(probability.dtype)
@@ -493,9 +490,7 @@ class ParallelWorkspace(nn.Module):
                 int(self._ignition_eval_random_seed) + int(self._ignition_eval_random_counter)
             )
             self._ignition_eval_random_counter += 1
-            scores = torch.rand(
-                probability.shape, device=probability.device, generator=generator
-            )
+            scores = torch.rand(probability.shape, device=probability.device, generator=generator)
         elif mode == "salience_topk":
             scores = probability
         elif mode == "lowest_salience":
@@ -509,9 +504,9 @@ class ParallelWorkspace(nn.Module):
             # can drift from the requested rate for short or padded examples.
             flat_valid = valid.reshape(-1)
             flat_scores = scores.masked_fill(~valid, float("-inf")).reshape(-1)
-            count = int(torch.round(
-                flat_valid.sum().float() * float(self.ignition_eval_rate)
-            ).item())
+            count = int(
+                torch.round(flat_valid.sum().float() * float(self.ignition_eval_rate)).item()
+            )
             order = torch.argsort(flat_scores, descending=True, stable=True)
             flat_fired = torch.zeros_like(flat_valid)
             if count:
@@ -528,15 +523,23 @@ class ParallelWorkspace(nn.Module):
         )
         ranks = torch.empty_like(order)
         ranks.scatter_(
-            1, order, torch.arange(probability.shape[1], device=probability.device)
-            .expand_as(order),
+            1,
+            order,
+            torch.arange(probability.shape[1], device=probability.device).expand_as(order),
         )
         fired = ((ranks < fire_counts.unsqueeze(-1)) & valid).to(probability.dtype)
         return fired, fired
 
     def forward(
-        self, h, state, valid_mask=None, bypass=False, shuffle_readback=False,
-        routed=None, permute_readback=False, competition_sources=None,
+        self,
+        h,
+        state,
+        valid_mask=None,
+        bypass=False,
+        shuffle_readback=False,
+        routed=None,
+        permute_readback=False,
+        competition_sources=None,
         collect_kv_records: bool = False,
     ):
         self._aux_loss = None
@@ -547,14 +550,24 @@ class ParallelWorkspace(nn.Module):
         self._token_diagnostic_segment_start = 0
         if torch.is_grad_enabled() or h.shape[1] <= seg or self.broadcast_blocks:
             result = self._forward_seg(
-                h, state, valid_mask, bypass, shuffle_readback, routed, permute_readback,
-                competition_sources, collect_kv_records,
+                h,
+                state,
+                valid_mask,
+                bypass,
+                shuffle_readback,
+                routed,
+                permute_readback,
+                competition_sources,
+                collect_kv_records,
             )
             self.last_retrieval_readout = result[2].get("retrieval_readout")
             self.last_retrieval_hidden = result[2].get("retrieval_hidden")
             self.last_token_diagnostics = result[2].get("token_diagnostics")
-            if (not self.training and self.retrieval_query is not None
-                    and result[2].get("retrieval_readout") is not None):
+            if (
+                not self.training
+                and self.retrieval_query is not None
+                and result[2].get("retrieval_readout") is not None
+            ):
                 retrieval_loss = self._retrieval_objective(
                     h, result[2]["retrieval_readout"], valid_mask, deterministic=True
                 )
@@ -596,14 +609,16 @@ class ParallelWorkspace(nn.Module):
             if self.last_diag:
                 weight = (
                     segment_mask.float().sum()
-                    if segment_mask is not None else h.new_tensor(float(d.shape[0] * d.shape[1]))
+                    if segment_mask is not None
+                    else h.new_tensor(float(d.shape[0] * d.shape[1]))
                 ).clamp_min(1.0)
                 diagnostic_weight = diagnostic_weight + weight
                 for name, value in self.last_diag.items():
                     if torch.is_tensor(value) and value.numel() == 1:
-                        diagnostic_sums[name] = diagnostic_sums.get(
-                            name, torch.zeros_like(value, dtype=torch.float32)
-                        ) + value.detach().float() * weight
+                        diagnostic_sums[name] = (
+                            diagnostic_sums.get(name, torch.zeros_like(value, dtype=torch.float32))
+                            + value.detach().float() * weight
+                        )
         if diagnostic_sums:
             self.last_diag = {
                 name: value / diagnostic_weight for name, value in diagnostic_sums.items()
@@ -612,9 +627,7 @@ class ParallelWorkspace(nn.Module):
         self.last_retrieval_readout = (
             torch.cat(retrieval_readouts, 1) if retrieval_readouts else None
         )
-        self.last_retrieval_hidden = (
-            torch.cat(retrieval_hiddens, 1) if retrieval_hiddens else None
-        )
+        self.last_retrieval_hidden = torch.cat(retrieval_hiddens, 1) if retrieval_hiddens else None
         self.last_token_diagnostics = (
             {
                 **{
@@ -632,10 +645,12 @@ class ParallelWorkspace(nn.Module):
                             token_diagnostic_parts["query_slot_mask"]
                         ).any(0),
                     }
-                    if "query_slot_states" in token_diagnostic_parts else {}
+                    if "query_slot_states" in token_diagnostic_parts
+                    else {}
                 ),
             }
-            if token_diagnostic_parts else None
+            if token_diagnostic_parts
+            else None
         )
         if self.retrieval_query is not None and self.last_retrieval_readout is not None:
             retrieval_loss = self._retrieval_objective(
@@ -658,14 +673,18 @@ class ParallelWorkspace(nn.Module):
             return None
         if self.retrieval_mode in {"content", "key_value"}:
             return self._content_retrieval_objective(
-                h, readout, valid_mask, deterministic=deterministic,
+                h,
+                readout,
+                valid_mask,
+                deterministic=deterministic,
                 key_value=self.retrieval_mode == "key_value",
             )
         with torch.autocast(device_type=h.device.type, enabled=False):
             h, readout = h.float(), readout.float()
             valid = (
                 torch.ones(h.shape[:2], device=h.device, dtype=torch.bool)
-                if valid_mask is None else valid_mask.to(device=h.device, dtype=torch.bool)
+                if valid_mask is None
+                else valid_mask.to(device=h.device, dtype=torch.bool)
             )
             anchor_batch, anchor_positions, positive_lags, candidate_positions = [], [], [], []
             required_negatives = min(
@@ -682,9 +701,13 @@ class ParallelWorkspace(nn.Module):
                 eligible = valid_length - first_anchor
                 query_count = min(self.retrieval_queries, eligible)
                 if deterministic:
-                    sampled_anchors = torch.linspace(
-                        first_anchor, valid_length - 1, steps=query_count
-                    ).round().long().unique().tolist()
+                    sampled_anchors = (
+                        torch.linspace(first_anchor, valid_length - 1, steps=query_count)
+                        .round()
+                        .long()
+                        .unique()
+                        .tolist()
+                    )
                 else:
                     sampled_anchors = (
                         torch.randperm(eligible, device="cpu")[:query_count] + first_anchor
@@ -698,17 +721,22 @@ class ParallelWorkspace(nn.Module):
                         positive_index = int(torch.randint(len(available_lags), (), device="cpu"))
                     positive_lag = available_lags[positive_index]
                     negative_lags = [
-                        lag for index, lag in enumerate(available_lags)
-                        if index != positive_index
+                        lag for index, lag in enumerate(available_lags) if index != positive_index
                     ]
                     negative_count = required_negatives
                     if deterministic:
-                        chosen = torch.linspace(
-                            0, len(negative_lags) - 1, steps=negative_count
-                        ).round().long().unique().tolist()
+                        chosen = (
+                            torch.linspace(0, len(negative_lags) - 1, steps=negative_count)
+                            .round()
+                            .long()
+                            .unique()
+                            .tolist()
+                        )
                         negative_lags = [negative_lags[index] for index in chosen]
                     else:
-                        chosen = torch.randperm(len(negative_lags), device="cpu")[:negative_count].tolist()
+                        chosen = torch.randperm(len(negative_lags), device="cpu")[
+                            :negative_count
+                        ].tolist()
                         negative_lags = [negative_lags[index] for index in chosen]
                     anchor_batch.append(batch_index)
                     anchor_positions.append(anchor)
@@ -723,14 +751,13 @@ class ParallelWorkspace(nn.Module):
             positive_lag_tensor = torch.tensor(positive_lags, device=h.device, dtype=torch.long)
             candidate_indices = torch.tensor(candidate_positions, device=h.device, dtype=torch.long)
             lag_code = self.retrieval_lag_embedding(positive_lag_tensor)
-            query = self.retrieval_query(torch.cat((
-                readout[batch_indices, anchor_indices], lag_code
-            ), dim=-1))
+            query = self.retrieval_query(
+                torch.cat((readout[batch_indices, anchor_indices], lag_code), dim=-1)
+            )
             keys = self.retrieval_key(h[batch_indices[:, None], candidate_indices].detach())
-            logits = (
-                F.normalize(query, dim=-1).unsqueeze(1)
-                * F.normalize(keys, dim=-1)
-            ).sum(-1) / self.retrieval_temperature
+            logits = (F.normalize(query, dim=-1).unsqueeze(1) * F.normalize(keys, dim=-1)).sum(
+                -1
+            ) / self.retrieval_temperature
             return F.cross_entropy(
                 logits, torch.zeros(logits.shape[0], dtype=torch.long, device=h.device)
             )
@@ -739,8 +766,11 @@ class ParallelWorkspace(nn.Module):
         """Retrieve the content-matched past item, optionally its paired next-state value."""
         with torch.autocast(device_type=h.device.type, enabled=False):
             h, readout = h.float(), readout.float()
-            valid = (torch.ones(h.shape[:2], device=h.device, dtype=torch.bool)
-                     if valid_mask is None else valid_mask.to(device=h.device, dtype=torch.bool))
+            valid = (
+                torch.ones(h.shape[:2], device=h.device, dtype=torch.bool)
+                if valid_mask is None
+                else valid_mask.to(device=h.device, dtype=torch.bool)
+            )
             rows = []
             needed_negatives = min(
                 self.retrieval_negatives,
@@ -755,11 +785,17 @@ class ParallelWorkspace(nn.Module):
                 eligible = valid_length - first_anchor
                 count = min(self.retrieval_queries, eligible)
                 if deterministic:
-                    anchors = torch.linspace(
-                        first_anchor, valid_length - 1, steps=count
-                    ).round().long().unique().tolist()
+                    anchors = (
+                        torch.linspace(first_anchor, valid_length - 1, steps=count)
+                        .round()
+                        .long()
+                        .unique()
+                        .tolist()
+                    )
                 else:
-                    anchors = (torch.randperm(eligible, device="cpu")[:count] + first_anchor).tolist()
+                    anchors = (
+                        torch.randperm(eligible, device="cpu")[:count] + first_anchor
+                    ).tolist()
                 for anchor in anchors:
                     max_lag = min(self.retrieval_max_lag, anchor - int(key_value))
                     positions = list(range(anchor - max_lag, anchor - self.retrieval_min_lag + 1))
@@ -769,46 +805,62 @@ class ParallelWorkspace(nn.Module):
                     candidate_keys = h[batch_index, positions].detach()
                     # The cue defines a deterministic content-based positive. This label is
                     # stop-gradient; the workspace readout must learn to recover it.
-                    positive_i = int((
-                        F.normalize(candidate_keys, dim=-1) @ F.normalize(cue, dim=-1)
-                    ).argmax())
+                    positive_i = int(
+                        (F.normalize(candidate_keys, dim=-1) @ F.normalize(cue, dim=-1)).argmax()
+                    )
                     negative_positions = [p for i, p in enumerate(positions) if i != positive_i]
                     negative_count = min(needed_negatives, len(negative_positions))
                     if negative_count == 0:
                         continue
                     if deterministic:
-                        indices = torch.linspace(
-                            0, len(negative_positions) - 1, steps=negative_count
-                        ).round().long().unique().tolist()
+                        indices = (
+                            torch.linspace(0, len(negative_positions) - 1, steps=negative_count)
+                            .round()
+                            .long()
+                            .unique()
+                            .tolist()
+                        )
                     else:
-                        indices = torch.randperm(len(negative_positions), device="cpu")[:negative_count].tolist()
+                        indices = torch.randperm(len(negative_positions), device="cpu")[
+                            :negative_count
+                        ].tolist()
                     selected = [positions[positive_i], *(negative_positions[i] for i in indices)]
                     rows.append((batch_index, anchor, selected, cue))
             if not rows:
                 return None
             batch_ids = torch.tensor([row[0] for row in rows], device=h.device, dtype=torch.long)
             anchor_ids = torch.tensor([row[1] for row in rows], device=h.device, dtype=torch.long)
-            candidate_ids = torch.tensor([row[2] for row in rows], device=h.device, dtype=torch.long)
-            cues = torch.stack([row[3] for row in rows])
+            candidate_ids = torch.tensor(
+                [row[2] for row in rows], device=h.device, dtype=torch.long
+            )
             # The cue defines the positive index and is used by workspace attention;
             # it is deliberately absent from the retrieval scoring head input.
             query = self.retrieval_query(readout[batch_ids, anchor_ids])
             if key_value:
                 # Candidate positions encode keys; their following states are values.
                 values = self.retrieval_value(h[batch_ids[:, None], candidate_ids + 1].detach())
-                logits = (F.normalize(query, dim=-1).unsqueeze(1)
-                          * F.normalize(values, dim=-1)).sum(-1) / self.retrieval_temperature
+                logits = (
+                    F.normalize(query, dim=-1).unsqueeze(1) * F.normalize(values, dim=-1)
+                ).sum(-1) / self.retrieval_temperature
             else:
                 keys = self.retrieval_key(h[batch_ids[:, None], candidate_ids].detach())
-                logits = (F.normalize(query, dim=-1).unsqueeze(1)
-                          * F.normalize(keys, dim=-1)).sum(-1) / self.retrieval_temperature
+                logits = (F.normalize(query, dim=-1).unsqueeze(1) * F.normalize(keys, dim=-1)).sum(
+                    -1
+                ) / self.retrieval_temperature
             return F.cross_entropy(
                 logits, torch.zeros(logits.shape[0], dtype=torch.long, device=h.device)
             )
 
     def _forward_seg(
-        self, h, state, valid_mask=None, bypass=False, shuffle_readback=False,
-        routed=None, permute_readback=False, competition_sources=None,
+        self,
+        h,
+        state,
+        valid_mask=None,
+        bypass=False,
+        shuffle_readback=False,
+        routed=None,
+        permute_readback=False,
+        competition_sources=None,
         collect_kv_records: bool = False,
     ):
         """h: (B,T,D); state: (B,S,D). Returns (delta (B,T,D) fp32, new_state, aux)."""
@@ -860,9 +912,7 @@ class ParallelWorkspace(nn.Module):
                     2,
                     record_indices.unsqueeze(-1).expand(-1, -1, -1, c.shape[-1]),
                 )
-                kv_commit_mask = torch.ones(
-                    record_indices.shape, device=h.device, dtype=torch.bool
-                )
+                kv_commit_mask = torch.ones(record_indices.shape, device=h.device, dtype=torch.bool)
                 if valid_mask is not None:
                     kv_commit_mask &= valid_mask.unsqueeze(-1).bool()
                 selected_write_mass = u.gather(2, record_indices)
@@ -877,9 +927,7 @@ class ParallelWorkspace(nn.Module):
                 elif self.num_slots > 1:
                     cr_after_write = cr_after_write.roll(1, 2)
                     cr_before_write = cr_before_write.roll(1, 2)
-            read_logits = (
-                self.Wq(h if rd is None else h + rd) @ self.read_keys.t() * self.scale
-            )
+            read_logits = self.Wq(h if rd is None else h + rd) @ self.read_keys.t() * self.scale
             alpha = (4.0 * torch.tanh(read_logits / 4.0)).softmax(-1)
             readout_after_write = torch.einsum("bts,btsd->btd", alpha, cr_after_write)
             readout_before_write = torch.einsum("bts,btsd->btd", alpha, cr_before_write)
@@ -888,28 +936,25 @@ class ParallelWorkspace(nn.Module):
                 if r.shape[0] < 2:
                     raise ValueError("readback permutation requires batch size >= 2")
                 r = r.roll(1, dims=0)
-            delta = (
-                torch.zeros_like(h) if bypass
-                else torch.sigmoid(self.read_gate) * self.Wo(r)
-            )
+            delta = torch.zeros_like(h) if bypass else torch.sigmoid(self.read_gate) * self.Wo(r)
             delta_before_ignition = delta
             if self.Ws is not None and not self.ignition_feedback_only:
                 delta = delta * gate.unsqueeze(-1)
-            causal_retrieval = (
-                self.read_before_write or self.retrieval_mode in {"content", "key_value"}
-            )
+            causal_retrieval = self.read_before_write or self.retrieval_mode in {
+                "content",
+                "key_value",
+            }
             retrieval_readout = (
                 torch.zeros_like(readout_before_write)
-                if bypass else (readout_before_write if causal_retrieval else r)
+                if bypass
+                else (readout_before_write if causal_retrieval else r)
             )
             readback_prediction_loss = None
             retrieval_loss = None
             auxiliary_terms = []
             if self.training and self.readback_predictor is not None:
                 if h.shape[1] > 1:
-                    prediction = F.layer_norm(
-                        self.readback_predictor(r[:, :-1]), (self.d_model,)
-                    )
+                    prediction = F.layer_norm(self.readback_predictor(r[:, :-1]), (self.d_model,))
                     target = F.layer_norm(h[:, 1:].detach(), (self.d_model,))
                     pair_mask = (
                         torch.ones(h.shape[:2], device=h.device, dtype=torch.float32)
@@ -919,27 +964,25 @@ class ParallelWorkspace(nn.Module):
                     pair_mask = pair_mask[:, :-1] * pair_mask[:, 1:]
                     per_position = (prediction - target).square().mean(-1)
                     readback_prediction_loss = (
-                        (per_position * pair_mask).sum() / pair_mask.sum().clamp_min(1.0)
-                    )
+                        per_position * pair_mask
+                    ).sum() / pair_mask.sum().clamp_min(1.0)
                 else:
                     readback_prediction_loss = r.sum() * 0.0
-                auxiliary_terms.append(
-                    self.readback_prediction_lambda * readback_prediction_loss
-                )
+                auxiliary_terms.append(self.readback_prediction_lambda * readback_prediction_loss)
             if self.training and self.retrieval_query is not None:
                 retrieval_loss = self._retrieval_objective(
                     h, retrieval_readout, valid_mask, deterministic=False
                 )
                 if retrieval_loss is not None:
                     auxiliary_terms.append(self.retrieval_lambda * retrieval_loss)
-            if (self.training and self.Ws is not None
-                    and not self.reader_conditioned_ignition):
-                _m = (torch.ones(h.shape[:2], device=h.device) if valid_mask is None
-                      else valid_mask.float())
-                _rate = (sal * _m).sum() / _m.sum().clamp_min(1.0)
-                auxiliary_terms.append(
-                    self.ignition_lambda * (_rate - self.ignition_rate).square()
+            if self.training and self.Ws is not None and not self.reader_conditioned_ignition:
+                _m = (
+                    torch.ones(h.shape[:2], device=h.device)
+                    if valid_mask is None
+                    else valid_mask.float()
                 )
+                _rate = (sal * _m).sum() / _m.sum().clamp_min(1.0)
+                auxiliary_terms.append(self.ignition_lambda * (_rate - self.ignition_rate).square())
             self._aux_loss = (
                 sum(auxiliary_terms[1:], auxiliary_terms[0]) if auxiliary_terms else None
             )
@@ -951,7 +994,8 @@ class ParallelWorkspace(nn.Module):
             with torch.no_grad():
                 mask = (
                     torch.ones(h.shape[:2], device=h.device, dtype=torch.float32)
-                    if valid_mask is None else valid_mask.to(device=h.device, dtype=torch.float32)
+                    if valid_mask is None
+                    else valid_mask.to(device=h.device, dtype=torch.float32)
                 )
                 denom = mask.sum().clamp_min(1.0)
 
@@ -960,11 +1004,15 @@ class ParallelWorkspace(nn.Module):
 
                 def masked_rms(value):
                     expanded = mask.unsqueeze(-1)
-                    return ((value.detach().float().square() * expanded).sum()
-                            / (denom * value.shape[-1])).sqrt()
+                    return (
+                        (value.detach().float().square() * expanded).sum()
+                        / (denom * value.shape[-1])
+                    ).sqrt()
 
                 def normalized_entropy(probability):
-                    entropy = -(probability.float() * probability.float().clamp_min(1e-8).log()).sum(-1)
+                    entropy = -(
+                        probability.float() * probability.float().clamp_min(1e-8).log()
+                    ).sum(-1)
                     return entropy / max(math.log(max(self.num_slots, 2)), 1e-8)
 
                 ignition_diagnostics = {}
@@ -986,8 +1034,7 @@ class ParallelWorkspace(nn.Module):
                         "ignition_probability_entropy": masked_mean(
                             -(
                                 ignition_probability * ignition_probability.log()
-                                + (1.0 - ignition_probability)
-                                * (1.0 - ignition_probability).log()
+                                + (1.0 - ignition_probability) * (1.0 - ignition_probability).log()
                             )
                         ),
                         "ignition_delta_before_rms": delta_before_rms,
@@ -1008,9 +1055,7 @@ class ParallelWorkspace(nn.Module):
                 average_write = (u.detach().float() * mask.unsqueeze(-1)).sum((0, 1)) / denom
                 self.last_diag = {
                     "delta_rms": masked_rms(delta),
-                    "delta_to_hidden_rms": (
-                        masked_rms(delta) / masked_rms(h).clamp_min(1e-8)
-                    ),
+                    "delta_to_hidden_rms": (masked_rms(delta) / masked_rms(h).clamp_min(1e-8)),
                     "Wo_rms": self.Wo.weight.detach().square().mean().sqrt(),
                     "read_gate": torch.sigmoid(self.read_gate.detach()),
                     "write_token_entropy": masked_mean(normalized_entropy(w.detach())),
@@ -1020,22 +1065,25 @@ class ParallelWorkspace(nn.Module):
                     ).mean(),
                     "write_active_slot_fraction": (hard_usage > 0).float().mean(),
                     "write_mass_active_slot_fraction": (
-                        average_write > average_write.sum().clamp_min(1e-8)
-                        / self.num_slots * 0.05
-                    ).float().mean(),
+                        average_write > average_write.sum().clamp_min(1e-8) / self.num_slots * 0.05
+                    )
+                    .float()
+                    .mean(),
                     "write_gate_mean": masked_mean(u.detach().sum(-1)),
                     "read_token_entropy": masked_mean(normalized_entropy(alpha.detach())),
                     "read_usage_entropy": normalized_entropy(read_usage.unsqueeze(0)).mean(),
                     "read_active_slot_fraction": (
-                        read_usage > read_usage.sum().clamp_min(1e-8)
-                        / self.num_slots * 0.05
-                    ).float().mean(),
+                        read_usage > read_usage.sum().clamp_min(1e-8) / self.num_slots * 0.05
+                    )
+                    .float()
+                    .mean(),
                     **(
                         {
                             "writer_competition_entropy": masked_mean(
-                                -(source_competition.detach().float()
-                                  * source_competition.detach().float().clamp_min(1e-8).log()
-                                  ).sum(-1)
+                                -(
+                                    source_competition.detach().float()
+                                    * source_competition.detach().float().clamp_min(1e-8).log()
+                                ).sum(-1)
                                 / max(math.log(max(source_competition.shape[-1], 2)), 1e-8)
                             ),
                             "writer_competition_top_probability": masked_mean(
@@ -1044,12 +1092,16 @@ class ParallelWorkspace(nn.Module):
                             **{
                                 f"writer_competition_source_{index}_frequency": (
                                     (source_competition.detach().argmax(-1) == index)
-                                    .float().mul(mask).sum() / denom
+                                    .float()
+                                    .mul(mask)
+                                    .sum()
+                                    / denom
                                 )
                                 for index in range(source_competition.shape[-1])
                             },
                         }
-                        if source_competition is not None else {}
+                        if source_competition is not None
+                        else {}
                     ),
                     **ignition_diagnostics,
                     **(
@@ -1059,11 +1111,13 @@ class ParallelWorkspace(nn.Module):
                     ),
                     **(
                         {"readback_prediction_loss": readback_prediction_loss.detach()}
-                        if readback_prediction_loss is not None else {}
+                        if readback_prediction_loss is not None
+                        else {}
                     ),
                     **(
                         {"retrieval_loss": retrieval_loss.detach()}
-                        if retrieval_loss is not None else {}
+                        if retrieval_loss is not None
+                        else {}
                     ),
                 }
         slots = cr_before_write if self.read_before_write else cr_after_write
@@ -1077,22 +1131,23 @@ class ParallelWorkspace(nn.Module):
             "retrieval_hidden": h,
             **(
                 {"kv_records": kv_records, "kv_commit_mask": kv_commit_mask}
-                if collect_kv_records else {}
+                if collect_kv_records
+                else {}
             ),
-            **(
-                {"write_factors": ((u, write_values),)}
-                if self.intermediate_write_stages else {}
-            ),
+            **({"write_factors": ((u, write_values),)} if self.intermediate_write_stages else {}),
             **({"broadcast_gate": gate} if self.Ws is not None else {}),
             **({"slots": slots} if self.broadcast_blocks else {}),
             **(
-                {"token_diagnostics": {
-                    "write_weights": w.detach(),
-                    "write_update": u.detach(),
-                    "read_weights": alpha.detach(),
-                    **self._query_slot_diagnostic(diagnostic_slots),
-                }}
-                if self.capture_token_diagnostics else {}
+                {
+                    "token_diagnostics": {
+                        "write_weights": w.detach(),
+                        "write_update": u.detach(),
+                        "read_weights": alpha.detach(),
+                        **self._query_slot_diagnostic(diagnostic_slots),
+                    }
+                }
+                if self.capture_token_diagnostics
+                else {}
             ),
         }
         if torch.is_grad_enabled():
@@ -1110,7 +1165,7 @@ class ParallelWorkspace(nn.Module):
         states = slots.new_zeros((slots.shape[0], slots.shape[2], slots.shape[3]))
         mask = torch.zeros((slots.shape[0],), device=slots.device, dtype=torch.bool)
         segment_start = int(getattr(self, "_token_diagnostic_segment_start", 0))
-        for batch_index, position in enumerate(positions[:slots.shape[0]]):
+        for batch_index, position in enumerate(positions[: slots.shape[0]]):
             local_position = int(position) - segment_start
             if 0 <= local_position < slots.shape[1]:
                 states[batch_index] = slots[batch_index, local_position].detach()

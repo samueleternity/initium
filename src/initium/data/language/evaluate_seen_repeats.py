@@ -8,9 +8,9 @@ its matched workspace-null control.
 from __future__ import annotations
 
 import argparse
-from dataclasses import fields
 import json
 import math
+from dataclasses import fields
 from pathlib import Path
 
 import torch
@@ -34,21 +34,24 @@ def _read_checkpoint(path: Path, tokenizer_path: Path):
 
     arch_raw = dict(raw.get("architecture", {}))
     for name in (
-        "neuromod_combine", "neuromod_groups", "modulation_targets", "modulation_blocks",
-        "workspace_moe_broadcast_blocks", "workspace_broadcast_blocks",
+        "neuromod_combine",
+        "neuromod_groups",
+        "modulation_targets",
+        "modulation_blocks",
+        "workspace_moe_broadcast_blocks",
+        "workspace_broadcast_blocks",
     ):
         if name in arch_raw:
             arch_raw[name] = tuple(arch_raw[name])
     architecture = ArchitectureConfig(**arch_raw)
     root_names = {
-        field.name for field in fields(LanguageRunConfig)
+        field.name
+        for field in fields(LanguageRunConfig)
         if field.name not in {"architecture", "loss_weights"}
     }
     root_values = {name: raw[name] for name in root_names if name in raw}
     loss_weights = LossWeights(**raw.get("loss_weights", {}))
-    config = LanguageRunConfig(
-        **root_values, architecture=architecture, loss_weights=loss_weights
-    )
+    config = LanguageRunConfig(**root_values, architecture=architecture, loss_weights=loss_weights)
 
     tokenizer = load_tokenizer(tokenizer_path)
     model = LanguageWorldModel(
@@ -64,8 +67,15 @@ def _read_checkpoint(path: Path, tokenizer_path: Path):
     return model, config, raw, tokenizer, int(payload.get("step", -1))
 
 
-def _validation_batches(manifest_path: Path, *, batch_size: int, sequence_length: int,
-                        seed: int, eos_id: int | None, batches: int):
+def _validation_batches(
+    manifest_path: Path,
+    *,
+    batch_size: int,
+    sequence_length: int,
+    seed: int,
+    eos_id: int | None,
+    batches: int,
+):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     root = manifest_path.parent
     if manifest.get("token_format", "jsonl") == "uint16-little-endian-flat-v1":
@@ -74,17 +84,18 @@ def _validation_batches(manifest_path: Path, *, batch_size: int, sequence_length
         if "validation" not in packed or not token_count:
             raise ValueError("corpus manifest has no packed validation split")
         stream = PackedTokenBatchStream(
-            root / packed["validation"], token_count=int(token_count),
-            batch_size=batch_size, sequence_length=sequence_length, seed=seed,
+            root / packed["validation"],
+            token_count=int(token_count),
+            batch_size=batch_size,
+            sequence_length=sequence_length,
+            seed=seed,
             eos_id=eos_id,
         )
     elif manifest.get("token_format", "jsonl") == "jsonl":
         paths = [root / path for path in manifest.get("shards", {}).get("validation", [])]
         if not paths:
             raise ValueError("corpus manifest has no JSONL validation shards")
-        stream = JsonlBatchStream(
-            paths, batch_size=batch_size, seed=seed, split="validation"
-        )
+        stream = JsonlBatchStream(paths, batch_size=batch_size, seed=seed, split="validation")
     else:
         raise ValueError(f"unsupported corpus token format {manifest.get('token_format')!r}")
     return [stream.next_batch() for _ in range(batches)]
@@ -94,12 +105,11 @@ def _make_ids(rows, *, sequence_length: int, pad_id: int) -> torch.Tensor:
     ids = torch.full((len(rows), sequence_length), pad_id, dtype=torch.long)
     for index, row in enumerate(rows):
         tokens = row["input_ids"][:sequence_length]
-        ids[index, :len(tokens)] = torch.as_tensor(tokens, dtype=torch.long)
+        ids[index, : len(tokens)] = torch.as_tensor(tokens, dtype=torch.long)
     return ids
 
 
-def _repeat_targets(ids: torch.Tensor, *, chunk_count: int, special_ids: set[int],
-                    pad_id: int):
+def _repeat_targets(ids: torch.Tensor, *, chunk_count: int, special_ids: set[int], pad_id: int):
     """Classify repeated-token prediction positions by the previous occurrence."""
     length = ids.shape[1]
     chunk_size = math.ceil(length / chunk_count)
@@ -122,14 +132,20 @@ def _repeat_targets(ids: torch.Tensor, *, chunk_count: int, special_ids: set[int
 
 
 @torch.inference_mode()
-def _score_model(model, batches, *, sequence_length: int, pad_id: int,
-                 special_ids: set[int], device: torch.device):
+def _score_model(
+    model,
+    batches,
+    *,
+    sequence_length: int,
+    pad_id: int,
+    special_ids: set[int],
+    device: torch.device,
+):
     chunk_count = model.carry_chunks
     if chunk_count < 2 or sequence_length // 64 < chunk_count:
         raise ValueError("checkpoint must use at least two carry chunks of 64 tokens")
     totals = {
-        name: {"count": 0, "nll_sum": 0.0, "correct": 0}
-        for name in ("same_chunk", "earlier_chunk")
+        name: {"count": 0, "nll_sum": 0.0, "correct": 0} for name in ("same_chunk", "earlier_chunk")
     }
     for rows in batches:
         ids = _make_ids(rows, sequence_length=sequence_length, pad_id=pad_id).to(device)
@@ -141,15 +157,13 @@ def _score_model(model, batches, *, sequence_length: int, pad_id: int,
         weight = model.output_weight().float()
         for category, positions in targets.items():
             for offset in range(0, len(positions), 256):
-                part = positions[offset:offset + 256]
+                part = positions[offset : offset + 256]
                 batch_indices = torch.tensor([item[0] for item in part], device=device)
                 context_positions = torch.tensor([item[1] - 1 for item in part], device=device)
                 labels = torch.tensor([item[2] for item in part], device=device)
                 logits = F.linear(hidden[batch_indices, context_positions].float(), weight)
                 log_probs = F.log_softmax(logits, dim=-1)
-                totals[category]["nll_sum"] += float(
-                    -log_probs.gather(1, labels[:, None]).sum()
-                )
+                totals[category]["nll_sum"] += float(-log_probs.gather(1, labels[:, None]).sum())
                 totals[category]["correct"] += int((logits.argmax(-1) == labels).sum())
                 totals[category]["count"] += len(part)
 
@@ -204,31 +218,46 @@ def main():
     workspace_match_config.pop("workspace_null", None)
     null_match_config.pop("workspace_null", None)
     if workspace_match_config != null_match_config:
-        raise ValueError("checkpoint run configs differ beyond workspace_null; controls are not matched")
+        raise ValueError(
+            "checkpoint run configs differ beyond workspace_null; controls are not matched"
+        )
 
     sequence_length = workspace_config.max_sequence_tokens
     pad_id = tokenizer.token_to_id("<pad>")
     eos_id = tokenizer.token_to_id("<eos>") if workspace_raw.get("single_doc_windows") else None
     batches = _validation_batches(
-        args.corpus_manifest, batch_size=args.batch_size, sequence_length=sequence_length,
-        seed=args.seed, eos_id=eos_id, batches=args.batches,
+        args.corpus_manifest,
+        batch_size=args.batch_size,
+        sequence_length=sequence_length,
+        seed=args.seed,
+        eos_id=eos_id,
+        batches=args.batches,
     )
     special_ids = {
-        token_id for token in SPECIAL_TOKENS
+        token_id
+        for token in SPECIAL_TOKENS
         if (token_id := tokenizer.token_to_id(token)) is not None
     }
     workspace_model.to(device)
     workspace_metrics = _score_model(
-        workspace_model, batches, sequence_length=sequence_length, pad_id=pad_id,
-        special_ids=special_ids, device=device,
+        workspace_model,
+        batches,
+        sequence_length=sequence_length,
+        pad_id=pad_id,
+        special_ids=special_ids,
+        device=device,
     )
     workspace_model.to("cpu")
     if device.type == "cuda":
         torch.cuda.empty_cache()
     null_model.to(device)
     null_metrics = _score_model(
-        null_model, batches, sequence_length=sequence_length, pad_id=pad_id,
-        special_ids=special_ids, device=device,
+        null_model,
+        batches,
+        sequence_length=sequence_length,
+        pad_id=pad_id,
+        special_ids=special_ids,
+        device=device,
     )
     comparison = {}
     for category in ("same_chunk", "earlier_chunk"):

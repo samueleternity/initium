@@ -11,9 +11,9 @@ import argparse
 import gzip
 import hashlib
 import json
-from pathlib import Path
 import random
 import re
+from pathlib import Path
 
 from tokenizers import Tokenizer
 
@@ -21,9 +21,21 @@ from tokenizers import Tokenizer
 def _lexical_token_ids(tokenizer, limit: int):
     special_ids = {
         tokenizer.token_to_id(token)
-        for token in ("<pad>", "<unk>", "<bos>", "<eos>", "<system>", "<user>",
-                      "<assistant>", "<tool>", "<turn_end>", "<state>", "<action>",
-                      "<memory>", "<refusal>")
+        for token in (
+            "<pad>",
+            "<unk>",
+            "<bos>",
+            "<eos>",
+            "<system>",
+            "<user>",
+            "<assistant>",
+            "<tool>",
+            "<turn_end>",
+            "<state>",
+            "<action>",
+            "<memory>",
+            "<refusal>",
+        )
     }
     found = []
     for token_id in range(tokenizer.get_vocab_size()):
@@ -45,8 +57,17 @@ def _lexical_token_ids(tokenizer, limit: int):
     return found
 
 
-def _make_row(rng, token_pools, markers, *, pairs: int, min_delay: int, max_delay: int,
-              split: str, example_id: int):
+def _make_row(
+    rng,
+    token_pools,
+    markers,
+    *,
+    pairs: int,
+    min_delay: int,
+    max_delay: int,
+    split: str,
+    example_id: int,
+):
     keys, values, noise = token_pools
     selected_keys = rng.sample(keys, pairs)
     selected_values = rng.sample(values, pairs)
@@ -90,10 +111,15 @@ def main():
     parser.add_argument("--train-examples", type=int, default=20_000)
     parser.add_argument("--validation-examples", type=int, default=2_000)
     parser.add_argument("--test-examples", type=int, default=2_000)
-    parser.add_argument("--pairs", type=int, default=16,
-                        help="distinct key/value bindings per example; >=2")
-    parser.add_argument("--min-delay", type=int, default=256,
-                        help="minimum filler tokens between bindings and the query")
+    parser.add_argument(
+        "--pairs", type=int, default=16, help="distinct key/value bindings per example; >=2"
+    )
+    parser.add_argument(
+        "--min-delay",
+        type=int,
+        default=256,
+        help="minimum filler tokens between bindings and the query",
+    )
     parser.add_argument("--max-delay", type=int, default=1024)
     parser.add_argument("--max-sequence-tokens", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=42)
@@ -113,17 +139,21 @@ def main():
     markers = {
         name: tokenizer.token_to_id(token)
         for name, token in {
-            "bos": "<bos>", "memory": "<memory>", "action": "<action>",
-            "user": "<user>", "assistant": "<assistant>", "turn_end": "<turn_end>",
+            "bos": "<bos>",
+            "memory": "<memory>",
+            "action": "<action>",
+            "user": "<user>",
+            "assistant": "<assistant>",
+            "turn_end": "<turn_end>",
         }.items()
     }
     if any(token_id is None for token_id in markers.values()):
         raise SystemExit("tokenizer is missing one or more required language special tokens")
     needed = 3 * args.pairs + 128
     lexical = _lexical_token_ids(tokenizer, needed)
-    keys = [token_id for token_id, _ in lexical[:args.pairs]]
-    values = [token_id for token_id, _ in lexical[args.pairs:2 * args.pairs]]
-    noise = [token_id for token_id, _ in lexical[2 * args.pairs:]]
+    keys = [token_id for token_id, _ in lexical[: args.pairs]]
+    values = [token_id for token_id, _ in lexical[args.pairs : 2 * args.pairs]]
+    noise = [token_id for token_id, _ in lexical[2 * args.pairs :]]
     if len(set(keys + values)) != 2 * args.pairs:
         raise SystemExit("failed to construct distinct single-token key and value vocabularies")
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -140,9 +170,14 @@ def main():
         with gzip.open(path, "wt", encoding="utf-8", compresslevel=6) as output:
             for _ in range(count):
                 row = _make_row(
-                    rng, (keys, values, noise), markers, pairs=args.pairs,
-                    min_delay=args.min_delay, max_delay=args.max_delay,
-                    split=split, example_id=example_id,
+                    rng,
+                    (keys, values, noise),
+                    markers,
+                    pairs=args.pairs,
+                    min_delay=args.min_delay,
+                    max_delay=args.max_delay,
+                    split=split,
+                    example_id=example_id,
                 )
                 if len(row["input_ids"]) > args.max_sequence_tokens:
                     raise RuntimeError("generated row exceeded validated maximum length")
@@ -151,8 +186,8 @@ def main():
                 output.write(json.dumps(row, separators=(",", ":")) + "\n")
                 example_id += 1
         print(
-            f"{split}: {count:,} examples, mean length={sum(lengths)/len(lengths):.1f}, "
-            f"mean key/value delay={sum(delays)/len(delays):.1f}, file={path}"
+            f"{split}: {count:,} examples, mean length={sum(lengths) / len(lengths):.1f}, "
+            f"mean key/value delay={sum(delays) / len(delays):.1f}, file={path}"
         )
     digest = hashlib.sha256(tokenizer_path.read_bytes()).hexdigest()
     manifest = {

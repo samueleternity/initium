@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import random
 import tempfile
+from pathlib import Path
 
 import torch
 
@@ -81,13 +81,8 @@ def _validate_model_state_compatibility(saved_state: dict, model) -> None:
         if unexpected:
             details.append(f"new current model entries: {unexpected[:5]}")
         if shape_mismatches:
-            details.append(
-                "shape mismatches (checkpoint, current): "
-                f"{shape_mismatches[:5]}"
-            )
-        raise ValueError(
-            "resume model parameters are incompatible; " + "; ".join(details)
-        )
+            details.append(f"shape mismatches (checkpoint, current): {shape_mismatches[:5]}")
+        raise ValueError("resume model parameters are incompatible; " + "; ".join(details))
 
 
 def file_sha256(path: str | Path) -> str:
@@ -98,9 +93,18 @@ def file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def save_checkpoint(path, *, model, optimizer, step: int, config: dict,
-                    tokenizer_path: str | Path, data_state: dict, scheduler=None,
-                    extra_state: dict | None = None):
+def save_checkpoint(
+    path,
+    *,
+    model,
+    optimizer,
+    step: int,
+    config: dict,
+    tokenizer_path: str | Path,
+    data_state: dict,
+    scheduler=None,
+    extra_state: dict | None = None,
+):
     """Atomically persist model, optimizer, RNG, and data-position state."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -129,9 +133,16 @@ def save_checkpoint(path, *, model, optimizer, step: int, config: dict,
             os.remove(temp_name)
 
 
-def save_model_snapshot(path, *, model, step: int, config: dict,
-                        tokenizer_path: str | Path, validation_metrics: dict,
-                        weight_kind: str):
+def save_model_snapshot(
+    path,
+    *,
+    model,
+    step: int,
+    config: dict,
+    tokenizer_path: str | Path,
+    validation_metrics: dict,
+    weight_kind: str,
+):
     """Atomically save an inference-only best-weight snapshot."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -159,30 +170,46 @@ def save_model_snapshot(path, *, model, step: int, config: dict,
 def load_model_snapshot(path, *, model, tokenizer_path: str | Path, map_location="cpu"):
     """Load a best-weight snapshot without optimizer or data-stream state."""
     payload = torch.load(path, map_location=map_location, weights_only=False)
-    if payload.get("kind") != "initium_language_model_snapshot" or payload.get("schema_version") != 1:
+    if (
+        payload.get("kind") != "initium_language_model_snapshot"
+        or payload.get("schema_version") != 1
+    ):
         raise ValueError("unsupported language model snapshot")
     saved_config = payload.get("config", {})
     if payload.get("config_sha256") not in {
-        _strict_config_hash(saved_config), canonical_config_hash(saved_config)
+        _strict_config_hash(saved_config),
+        canonical_config_hash(saved_config),
     }:
         raise ValueError("snapshot config fingerprint is invalid")
     if payload.get("tokenizer_sha256") != file_sha256(tokenizer_path):
         raise ValueError("tokenizer differs from model snapshot tokenizer")
     _validate_model_state_compatibility(payload["model"], model)
     model.load_state_dict(payload["model"])
-    return {"step": int(payload["step"]), "weight_kind": payload["weight_kind"],
-            "validation_metrics": payload.get("validation_metrics", {}),
-            "config": saved_config}
+    return {
+        "step": int(payload["step"]),
+        "weight_kind": payload["weight_kind"],
+        "validation_metrics": payload.get("validation_metrics", {}),
+        "config": saved_config,
+    }
 
 
-def load_checkpoint(path, *, model, optimizer, config: dict, tokenizer_path: str | Path,
-                    scheduler=None, map_location="cpu") -> dict:
+def load_checkpoint(
+    path,
+    *,
+    model,
+    optimizer,
+    config: dict,
+    tokenizer_path: str | Path,
+    scheduler=None,
+    map_location="cpu",
+) -> dict:
     payload = torch.load(path, map_location=map_location, weights_only=False)
     if payload.get("schema_version") != 1:
         raise ValueError("unsupported language checkpoint schema")
     saved_config = payload.get("config", {})
     if payload.get("config_sha256") not in {
-        _strict_config_hash(saved_config), canonical_config_hash(saved_config)
+        _strict_config_hash(saved_config),
+        canonical_config_hash(saved_config),
     }:
         raise ValueError("checkpoint config fingerprint is invalid")
     if payload.get("tokenizer_sha256") != file_sha256(tokenizer_path):
@@ -197,9 +224,10 @@ def load_checkpoint(path, *, model, optimizer, config: dict, tokenizer_path: str
     ]
     saved_optimizer = payload["optimizer"]
     saved_groups = saved_optimizer.get("param_groups", [])
-    if (len(saved_groups) != len(current_optimizer_groups)
-            or any(len(saved.get("params", [])) != len(current.get("params", []))
-                   for saved, current in zip(saved_groups, optimizer.param_groups))):
+    if len(saved_groups) != len(current_optimizer_groups) or any(
+        len(saved.get("params", [])) != len(current.get("params", []))
+        for saved, current in zip(saved_groups, optimizer.param_groups)
+    ):
         raise ValueError("resume optimizer parameter groups are incompatible")
 
     model.load_state_dict(payload["model"])
@@ -212,5 +240,8 @@ def load_checkpoint(path, *, model, optimizer, config: dict, tokenizer_path: str
     torch.set_rng_state(payload["torch_rng"])
     if torch.cuda.is_available() and payload.get("cuda_rng") is not None:
         torch.cuda.set_rng_state_all(payload["cuda_rng"])
-    return {"step": payload["step"], "data_state": payload["data_state"],
-            "extra_state": payload.get("extra_state", {})}
+    return {
+        "step": payload["step"],
+        "data_state": payload["data_state"],
+        "extra_state": payload.get("extra_state", {}),
+    }

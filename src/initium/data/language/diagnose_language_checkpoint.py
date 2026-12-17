@@ -11,6 +11,7 @@ import argparse
 from dataclasses import fields
 import json
 from pathlib import Path
+import re
 import warnings
 
 import torch
@@ -573,13 +574,19 @@ def _run(args, checkpoint_path, output_path):
                 uniform_writer_metrics = measure_workspace()
             finally:
                 workspace._compete_writers = original_competition
-            source_count = len(workspace.competition_blocks)
-            uniform_entropy = 1.0 if source_count > 1 else 0.0
             for name in list(uniform_writer_metrics):
-                if name.startswith("writer_competition_source_") and name.endswith("_frequency"):
+                stage_match = re.search(r"writer_stage_(\d+)_", name)
+                source_count = (
+                    len(workspace.intermediate_write_stages[int(stage_match.group(1)) - 1])
+                    if stage_match else len(workspace.competition_blocks)
+                )
+                if source_count < 1:
+                    continue
+                if ("writer_competition_source_" in name
+                        and name.endswith("_frequency")):
                     uniform_writer_metrics[name] = 1.0 / source_count
                 elif name.endswith("writer_competition_entropy"):
-                    uniform_writer_metrics[name] = uniform_entropy
+                    uniform_writer_metrics[name] = 1.0 if source_count > 1 else 0.0
                 elif name.endswith("writer_competition_top_probability"):
                     uniform_writer_metrics[name] = 1.0 / source_count
             workspace_metrics["uniform_writer_control"] = uniform_writer_metrics

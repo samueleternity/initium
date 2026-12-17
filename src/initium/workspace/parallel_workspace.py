@@ -854,7 +854,10 @@ class ParallelWorkspace(nn.Module):
                     F.normalize(query, dim=-1).unsqueeze(1) * F.normalize(values, dim=-1)
                 ).sum(-1) / self.retrieval_temperature
             else:
-                keys = self.retrieval_key(h[batch_ids[:, None], candidate_ids].detach())
+                retrieval_key = self.retrieval_key
+                if retrieval_key is None:
+                    raise RuntimeError("content retrieval requires a key projection")
+                keys = retrieval_key(h[batch_ids[:, None], candidate_ids].detach())
                 logits = (F.normalize(query, dim=-1).unsqueeze(1) * F.normalize(keys, dim=-1)).sum(
                     -1
                 ) / self.retrieval_temperature

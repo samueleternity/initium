@@ -222,11 +222,11 @@ def _activation_features(model, collator, tokenizer, device, task, rows, *, batc
     for index, block in enumerate(blocks):
         handles.append(
             block.register_forward_hook(
-                lambda _module, _inputs, output, i=index: captured[i].append(
-                    output.detach().float().mean(dim=1).cpu()
+                lambda _module, _inputs, output, i=index: (
+                    captured[i].append(output.detach().float().mean(dim=1).cpu())
+                    if torch.is_tensor(output) and output.ndim == 3
+                    else None
                 )
-                if torch.is_tensor(output) and output.ndim == 3
-                else None
             )
         )
     labels = []

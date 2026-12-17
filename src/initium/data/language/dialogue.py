@@ -31,7 +31,8 @@ def read_dialogues(path: str | Path):
 
 def encode_dialogue(dialogue: Dialogue, tokenizer, *, include_prior_assistant: bool = True):
     """Encode the full prefix and train assistant spans only, matching chat runtime history."""
-    ids, labels = [], []
+    ids: list[int] = []
+    labels: list[int] = []
     for turn in dialogue.turns:
         role_id = tokenizer.token_to_id(f"<{turn.role}>")
         end_id = tokenizer.token_to_id("<turn_end>")

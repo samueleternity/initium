@@ -242,6 +242,7 @@ def test_shuffle_ablation_shuffles_contextual_outputs_but_not_static_outputs():
             modulation_head=head,
             workspace_eval_bypass=False,
             eval_modulation_mode=mode,
+            eval_modulation_bypass_targets=set(),
         )
         return SplitGraphDNC._modulation_fn(stub, valid)
 
@@ -254,6 +255,7 @@ def test_shuffle_ablation_shuffles_contextual_outputs_but_not_static_outputs():
     torch.testing.assert_close(static_shuffled[3]["dt"], static_control[3]["dt"])
 
 
+@pytest.mark.gpu
 def test_zero_modulation_matches_normal_mamba1_block_when_cuda_kernel_is_available():
     pytest.importorskip("mamba_ssm")
     if not torch.cuda.is_available():

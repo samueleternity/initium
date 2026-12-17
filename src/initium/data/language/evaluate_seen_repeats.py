@@ -83,7 +83,7 @@ def _validation_batches(
         token_count = manifest.get("token_counts", {}).get("validation_tokens")
         if "validation" not in packed or not token_count:
             raise ValueError("corpus manifest has no packed validation split")
-        stream = PackedTokenBatchStream(
+        stream: PackedTokenBatchStream | JsonlBatchStream = PackedTokenBatchStream(
             root / packed["validation"],
             token_count=int(token_count),
             batch_size=batch_size,
@@ -113,9 +113,12 @@ def _repeat_targets(ids: torch.Tensor, *, chunk_count: int, special_ids: set[int
     """Classify repeated-token prediction positions by the previous occurrence."""
     length = ids.shape[1]
     chunk_size = math.ceil(length / chunk_count)
-    targets = {"same_chunk": [], "earlier_chunk": []}
+    targets: dict[str, list[tuple[int, int, int]]] = {
+        "same_chunk": [],
+        "earlier_chunk": [],
+    }
     for batch_index, sequence in enumerate(ids.tolist()):
-        latest_position = {}
+        latest_position: dict[int, int] = {}
         for position, token_id in enumerate(sequence):
             if token_id == pad_id or token_id in special_ids:
                 continue
@@ -144,7 +147,7 @@ def _score_model(
     chunk_count = model.carry_chunks
     if chunk_count < 2 or sequence_length // 64 < chunk_count:
         raise ValueError("checkpoint must use at least two carry chunks of 64 tokens")
-    totals = {
+    totals: dict[str, dict[str, float | int]] = {
         name: {"count": 0, "nll_sum": 0.0, "correct": 0} for name in ("same_chunk", "earlier_chunk")
     }
     for rows in batches:
@@ -167,13 +170,15 @@ def _score_model(
                 totals[category]["correct"] += int((logits.argmax(-1) == labels).sum())
                 totals[category]["count"] += len(part)
 
-    for values in totals.values():
+    results: dict[str, dict[str, float | int | None]] = {}
+    for name, values in totals.items():
         count = values["count"]
-        values["mean_nll"] = values["nll_sum"] / count if count else None
-        values["accuracy"] = values["correct"] / count if count else None
-        del values["nll_sum"]
-        del values["correct"]
-    return totals
+        results[name] = {
+            "count": count,
+            "mean_nll": values["nll_sum"] / count if count else None,
+            "accuracy": values["correct"] / count if count else None,
+        }
+    return results
 
 
 def _parse_args():

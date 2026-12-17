@@ -168,7 +168,7 @@ class InterleavedTrainer:
             raise ValueError("workspace_diagnostics_every must be >= 0")
         self.step_index = 0
         self._pending_lesson_event = False
-        self._pending_eval_signals = {}
+        self._pending_eval_signals: dict[str, float] = {}
         self.last_gradient_group_norms: dict[str, torch.Tensor] = {}
         self.last_workspace_parameter_diagnostics: dict[str, dict[str, float | None]] = {}
         self.consolidation_anchor = (
@@ -196,11 +196,11 @@ class InterleavedTrainer:
         if self.lr_schedule == "warmup_stable_decay":
             if step < self.lr_decay_start_step:
                 return self.base_lr
-            progress = min(max(step - self.lr_decay_start_step, 0), self.lr_decay_steps)
+            progress = float(min(max(step - self.lr_decay_start_step, 0), self.lr_decay_steps))
             progress /= self.lr_decay_steps
             return self.base_lr + (self.min_lr - self.base_lr) * progress
-        progress = min(
-            max(step - self.warmup_steps, 0), max(self.total_steps - self.warmup_steps, 1)
+        progress = float(
+            min(max(step - self.warmup_steps, 0), max(self.total_steps - self.warmup_steps, 1))
         )
         progress /= max(self.total_steps - self.warmup_steps, 1)
         return self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (1 + math.cos(math.pi * progress))
@@ -329,7 +329,10 @@ class InterleavedTrainer:
         )
         if accumulated:
             objective = next(iter(objective_batches))
-            microbatches = objective_batches[objective].batches
+            accumulated_batch = objective_batches[objective]
+            if not isinstance(accumulated_batch, AccumulatedBatches):
+                raise TypeError("accumulated optimizer steps require AccumulatedBatches")
+            microbatches = accumulated_batch.batches
             component_sums: dict[str, torch.Tensor] = {}
             objective_total = None
             for batch in microbatches:
@@ -441,13 +444,13 @@ class InterleavedTrainer:
                 if ".parallel_workspace." not in name or not any(p in name for p in probes):
                     continue
                 before = parameter.detach().float().clone()
-                grad = parameter.grad
+                parameter_grad = parameter.grad
                 workspace_parameter_snapshots[name] = before
                 workspace_parameter_stats[name] = {
                     "parameter_rms_before": float(before.square().mean().sqrt()),
                     "gradient_rms_preclip": (
-                        float(grad.detach().float().square().mean().sqrt())
-                        if grad is not None
+                        float(parameter_grad.detach().float().square().mean().sqrt())
+                        if parameter_grad is not None
                         else None
                     ),
                     "gradient_rms_postclip": None,
@@ -472,7 +475,8 @@ class InterleavedTrainer:
                 self.neuromodulator.gn_ema, 1e-8
             ):
                 for parameter in params:
-                    parameter.grad.mul_(0.25)
+                    if parameter.grad is not None:
+                        parameter.grad.mul_(0.25)
                 gradient_gate_applied = True
         loss_value = float(total.detach())
         if (
@@ -484,16 +488,17 @@ class InterleavedTrainer:
             loss_std = math.sqrt(max(self.neuromodulator.loss_var or 0.0, 0.0))
             if loss_value > self.neuromodulator.loss_fast + 3.0 * loss_std:
                 for parameter in params:
-                    parameter.grad.mul_(0.25)
+                    if parameter.grad is not None:
+                        parameter.grad.mul_(0.25)
                 loss_gate_applied = True
         if capture_workspace_parameters:
             for name, parameter in self.model.named_parameters():
                 if name not in workspace_parameter_stats:
                     continue
-                grad = parameter.grad
+                parameter_grad = parameter.grad
                 workspace_parameter_stats[name]["gradient_rms_postclip"] = (
-                    float(grad.detach().float().square().mean().sqrt())
-                    if grad is not None
+                    float(parameter_grad.detach().float().square().mean().sqrt())
+                    if parameter_grad is not None
                     else None
                 )
         self.optimizer.step()

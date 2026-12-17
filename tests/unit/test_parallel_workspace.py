@@ -194,6 +194,7 @@ def test_ignition_gates_direct_read_and_each_configured_broadcast_reader():
         assert message.abs().sum() > 0
 
 
+@pytest.mark.gpu
 def test_workspace_integration_is_step_zero_identity_when_mamba_cuda_is_available():
     pytest.importorskip("mamba_ssm")
     if not torch.cuda.is_available():

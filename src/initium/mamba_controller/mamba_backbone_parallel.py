@@ -494,6 +494,7 @@ class MambaBackboneParallel(nn.Module):
             raise ValueError("workspace broadcast block index is outside the backbone")
         if self.workspace_broadcast_blocks and (not moe_enabled or workspace_broadcast_slots < 1):
             raise ValueError("workspace broadcast blocks require MoE and positive workspace slots")
+        self.workspace_broadcast: WorkspaceBroadcast | ParallelMoEWorkspaceBroadcast | None
         if self.workspace_broadcast_blocks and workspace_broadcast_update_mode == "parallel_affine":
             self.workspace_broadcast = ParallelMoEWorkspaceBroadcast(
                 d_model,
@@ -1114,6 +1115,8 @@ class MambaBackboneParallel(nn.Module):
                 feedback_mod = modulation_fn(
                     h, {"readout": mod_context if mod_context is not None else feedback}
                 )
+            if feedback_start is None:
+                raise RuntimeError("recurrent feedback replay has no starting block")
             for i in range(feedback_start, len(self.blocks)):
                 block = self.blocks[i]
                 if i in workspace.feedback_broadcast_blocks:

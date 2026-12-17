@@ -1486,7 +1486,7 @@ def _evaluate_modulation_pathways(model, stream, collator, device, batches: int,
     old_bypass_targets = set(backbone.eval_modulation_bypass_targets)
     was_training = model.training
     values = {}
-    conditions = [("full", set())]
+    conditions: list[tuple[str, set[str]]] = [("full", set())]
     conditions.extend((f"without_{target}", {target}) for target in targets)
     conditions.append(("without_all", set(targets)))
     try:

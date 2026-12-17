@@ -100,7 +100,8 @@ class LanguageWorldModel(nn.Module):
             workspace_ignition_lambda=architecture.workspace_ignition_lambda,
             workspace_recurrent_feedback=architecture.workspace_recurrent_feedback,
             workspace_feedback_broadcast_blocks=(
-                architecture.workspace_feedback_broadcast_blocks or None
+                architecture.workspace_feedback_broadcast_blocks
+                or architecture.workspace_broadcast_blocks
             ),
             workspace_ignition_feedback_only=architecture.workspace_ignition_feedback_only,
             workspace_reader_conditioned_ignition=(

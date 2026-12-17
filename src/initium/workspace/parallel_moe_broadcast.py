@@ -17,6 +17,8 @@ from initium.workspace.parallel_workspace import _affine_scan
 
 
 class ParallelMoEWorkspaceBroadcast(nn.Module):
+    _scan_tril_mask: torch.Tensor
+
     """Affine-scan workspace for routed specialist outputs ``(B,T,K,D)``.
 
     The route-weighted specialists determine slot proposals. A learned
@@ -186,10 +188,10 @@ class ParallelMoEWorkspaceBroadcast(nn.Module):
                         .mean()
                         .sqrt()
                     )
+
                     def entropy(probabilities):
-                        return -(
-                            probabilities * probabilities.clamp_min(1e-8).log()
-                        ).sum(-1)
+                        return -(probabilities * probabilities.clamp_min(1e-8).log()).sum(-1)
+
                     self._last_diag = {
                         "write_mass": route_mass.detach().mean(),
                         "active_write_frac": (route_mass.detach().squeeze(-1) > 0).float().mean(),

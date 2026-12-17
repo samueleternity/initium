@@ -132,7 +132,15 @@ def test_synthetic_state_files_have_split_task_rows(tmp_path):
     logic = [json.loads(line) for line in open(paths["logic"], encoding="utf-8")]
     assert len(views) == len(transitions) == 3
     assert len(logic) == 24
-    assert all(row["split"] == stable_split(row["state_id"]) for row in views + transitions + logic)
+    state_ids = [
+        *(row["state_id"] for row in views),
+        *(row["before"]["state_id"] for row in transitions),
+        *(row["state_id"] for row in logic),
+    ]
+    assert all(
+        row["split"] == stable_split(state_id)
+        for row, state_id in zip(views + transitions + logic, state_ids)
+    )
     assert {row["label"] for row in logic} == {
         "valid_transition",
         "invalid_transition",
@@ -157,10 +165,10 @@ def test_dialogue_encoder_supervises_assistant_turns_only(tokenizer):
     encoded = encode_dialogue(dialogue, tokenizer)
     role_ids = [tokenizer.token_to_id(f"<{role}>") for role in ("system", "user", "assistant")]
     assert encoded["input_ids"][0] == role_ids[0]
-    assert encoded["input_ids"][3] == role_ids[1]
-    assert encoded["input_ids"][6] == role_ids[2]
-    assert encoded["labels"][:6] == [-100] * 6
-    assert encoded["labels"][6:] == encoded["input_ids"][6:]
+    assert encoded["input_ids"][4] == role_ids[1]
+    assert encoded["input_ids"][8] == role_ids[2]
+    assert encoded["labels"][:8] == [-100] * 8
+    assert encoded["labels"][8:] == encoded["input_ids"][8:]
 
 
 def test_dialogue_reader_rejects_empty_turns_and_unknown_roles(tmp_path):
@@ -385,7 +393,7 @@ def test_token_shards_split_and_config_validation(tmp_path):
 
     config = LanguageRunConfig(vocab_size=320, hidden_size=16, batch_size=2)
     assert config.architecture.workspace_parallel_dense
-    with pytest.raises(ValueError, match="inter-layer reads require"):
+    with pytest.raises(ValueError, match="inter-layer memory reads require"):
         ArchitectureConfig(memory_inter_layer_read=True)
     with pytest.raises(ValueError, match="at least one objective"):
         LossWeights(text=0, same_state=0, transition=0, logic=0, dialogue=0, workspace_kv=0)

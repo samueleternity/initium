@@ -35,8 +35,11 @@ class PointerGeneratorGate(nn.Module):
             nn.GELU(),
             nn.Linear(gate_size, 1),
         )
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
+        output_layer = self.net[-1]
+        if not isinstance(output_layer, nn.Linear):
+            raise TypeError("pointer-generator output layer must be linear")
+        nn.init.zeros_(output_layer.weight)
+        nn.init.zeros_(output_layer.bias)
 
     def forward(self, answer_state, workspace_readout):
         features = torch.cat((answer_state, workspace_readout), dim=-1)

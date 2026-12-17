@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -40,6 +41,8 @@ def _affine_scan(
 
 
 class ParallelWorkspace(nn.Module):
+    _scan_tril_mask: torch.Tensor
+
     def __init__(
         self,
         d_model: int,
@@ -185,9 +188,11 @@ class ParallelWorkspace(nn.Module):
         _nb = len(self.broadcast_blocks)
         self.bc_Wq = nn.ModuleList(nn.Linear(d_model, key_dim) for _ in range(_nb))
         self.bc_Wo = nn.ModuleList(nn.Linear(d_model, d_model) for _ in range(_nb))
-        for _m in self.bc_Wo:
-            nn.init.zeros_(_m.weight)
-            nn.init.zeros_(_m.bias)
+        for module in self.bc_Wo:
+            if not isinstance(module, nn.Linear):
+                raise TypeError("workspace broadcast outputs must be linear layers")
+            nn.init.zeros_(module.weight)
+            nn.init.zeros_(module.bias)
         self.scale = key_dim**-0.5
         # This mask is invariant across batches and steps. A non-persistent
         # buffer follows .to(device) without changing checkpoint state dicts.
@@ -196,6 +201,7 @@ class ParallelWorkspace(nn.Module):
             torch.ones(chunk, chunk, dtype=torch.bool).tril(),
             persistent=False,
         )
+        self.last_diag: dict[str, Any] = {}
         self.slot_keys = nn.Parameter(torch.randn(num_slots, key_dim))
         self.read_keys = nn.Parameter(torch.randn(num_slots, key_dim))
         self.Wk = nn.Linear(d_model, key_dim)
@@ -418,6 +424,8 @@ class ParallelWorkspace(nn.Module):
                     else effective_addition + contribution
                 )
                 suffix_decay = suffix_decay * (1.0 - prior_gate)
+            if effective_addition is None:
+                raise RuntimeError("workspace write factors produced no slot updates")
             slot_history = _affine_scan(
                 effective_decay,
                 effective_addition,
@@ -750,7 +758,10 @@ class ParallelWorkspace(nn.Module):
             anchor_indices = torch.tensor(anchor_positions, device=h.device, dtype=torch.long)
             positive_lag_tensor = torch.tensor(positive_lags, device=h.device, dtype=torch.long)
             candidate_indices = torch.tensor(candidate_positions, device=h.device, dtype=torch.long)
-            lag_code = self.retrieval_lag_embedding(positive_lag_tensor)
+            lag_embedding = self.retrieval_lag_embedding
+            if lag_embedding is None:
+                raise RuntimeError("lag retrieval requires a lag embedding")
+            lag_code = lag_embedding(positive_lag_tensor)
             query = self.retrieval_query(
                 torch.cat((readout[batch_indices, anchor_indices], lag_code), dim=-1)
             )

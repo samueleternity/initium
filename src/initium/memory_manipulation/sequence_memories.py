@@ -13,6 +13,7 @@ from typing import NamedTuple
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 class KVState(NamedTuple):
@@ -352,6 +353,8 @@ class CausalKVMemory(SequenceMemory):
         value_size: int = 64,
         topk: int | None = None,
         position_mode: str = "none",
+        chunked_recompute: bool = False,
+        attention_chunk_size: int = 128,
     ):
         super().__init__()
         if min(input_size, heads, key_size, value_size) <= 0:
@@ -362,12 +365,16 @@ class CausalKVMemory(SequenceMemory):
             raise ValueError("position_mode must be 'none' or 'rope'")
         if position_mode == "rope" and key_size % 2:
             raise ValueError("RoPE requires an even memory key size")
+        if attention_chunk_size < 1:
+            raise ValueError("attention_chunk_size must be positive")
         self.input_size = input_size
         self.heads = heads
         self.key_size = key_size
         self.value_size = value_size
         self.topk = topk
         self.position_mode = position_mode
+        self.chunked_recompute = bool(chunked_recompute)
+        self.attention_chunk_size = int(attention_chunk_size)
         self.query = nn.Linear(input_size, heads * key_size)
         self.key = nn.Linear(input_size, heads * key_size)
         self.value = nn.Linear(input_size, heads * value_size)
@@ -408,20 +415,66 @@ class CausalKVMemory(SequenceMemory):
         return q, k, v
 
     def _attention(self, q, keys, values, allowed):
-        allowed = allowed.expand(-1, q.shape[1], -1, -1)
-        if self.topk is not None and keys.shape[-2] > self.topk:
-            scores = torch.matmul(q.float(), keys.float().transpose(-2, -1))
-            scores.mul_(self.key_size**-0.5)
-            scores.masked_fill_(~allowed, torch.finfo(scores.dtype).min)
-            indices = scores.topk(min(self.topk, keys.shape[-2]), dim=-1).indices
-            selected = torch.zeros_like(allowed).scatter_(-1, indices, True)
-            allowed = allowed & selected
-        # SDPA supports a boolean allow-mask and chooses flash/memory-efficient
-        # kernels where available. All-masked rows (first token at lag=1) are
-        # explicitly zeroed after the kernel to avoid backend-dependent
-        # softmax behavior (including NaNs on some implementations).
-        has_allowed_key = allowed.any(dim=-1, keepdim=True)
-        out = F.scaled_dot_product_attention(q, keys, values, attn_mask=allowed)
+        if self.chunked_recompute:
+            outputs = []
+            diagnostic_masks = []
+            context_masks = []
+            for start in range(0, q.shape[-2], self.attention_chunk_size):
+                end = min(start + self.attention_chunk_size, q.shape[-2])
+                q_chunk = q[..., start:end, :]
+                mask_chunk = allowed[..., start:end, :].expand(-1, q.shape[1], -1, -1)
+                if self.topk is not None and keys.shape[-2] > self.topk:
+                    scores = torch.matmul(q_chunk.float(), keys.float().transpose(-2, -1))
+                    scores.mul_(self.key_size**-0.5)
+                    scores.masked_fill_(~mask_chunk, torch.finfo(scores.dtype).min)
+                    indices = scores.topk(min(self.topk, keys.shape[-2]), dim=-1).indices
+                    selected = torch.zeros_like(mask_chunk).scatter_(-1, indices, True)
+                    mask_chunk = mask_chunk & selected
+                if self._collect_memory_usage:
+                    diagnostic_masks.append(mask_chunk)
+                context_masks.append(mask_chunk.any(dim=-1, keepdim=True))
+
+                def attend(q_part, k_all, v_all, allowed_part):
+                    result = F.scaled_dot_product_attention(
+                        q_part, k_all, v_all, attn_mask=allowed_part
+                    )
+                    has_allowed = allowed_part.any(dim=-1, keepdim=True)
+                    return torch.where(has_allowed, result, torch.zeros_like(result))
+
+                if torch.is_grad_enabled() and any(
+                    tensor.requires_grad for tensor in (q_chunk, keys, values)
+                ):
+                    outputs.append(
+                        checkpoint(attend, q_chunk, keys, values, mask_chunk, use_reentrant=False)
+                    )
+                else:
+                    outputs.append(attend(q_chunk, keys, values, mask_chunk))
+            out = (
+                torch.cat(outputs, dim=-2)
+                if outputs
+                else q.new_zeros((*q.shape[:-1], values.shape[-1]))
+            )
+            has_allowed_key = (
+                torch.cat(context_masks, dim=-2)
+                if context_masks
+                else (allowed.any(dim=-1, keepdim=True).expand(-1, q.shape[1], -1, -1))
+            )
+            if diagnostic_masks:
+                allowed = torch.cat(diagnostic_masks, dim=-2)
+        else:
+            allowed = allowed.expand(-1, q.shape[1], -1, -1)
+            if self.topk is not None and keys.shape[-2] > self.topk:
+                scores = torch.matmul(q.float(), keys.float().transpose(-2, -1))
+                scores.mul_(self.key_size**-0.5)
+                scores.masked_fill_(~allowed, torch.finfo(scores.dtype).min)
+                indices = scores.topk(min(self.topk, keys.shape[-2]), dim=-1).indices
+                selected = torch.zeros_like(allowed).scatter_(-1, indices, True)
+                allowed = allowed & selected
+            # SDPA supports a boolean allow-mask and chooses flash/memory-efficient
+            # kernels where available. All-masked rows (first token at lag=1) are
+            # explicitly zeroed after the kernel to avoid backend-dependent behavior.
+            has_allowed_key = allowed.any(dim=-1, keepdim=True)
+            out = F.scaled_dot_product_attention(q, keys, values, attn_mask=allowed)
         if self._collect_memory_usage:
             self._record_usage_scalar("kv_history_tokens", keys.shape[-2])
             query_count = min(q.shape[-2], 16)

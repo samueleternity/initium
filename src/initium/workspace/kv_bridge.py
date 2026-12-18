@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 @dataclass
@@ -35,6 +36,8 @@ class WorkspaceKVBridge(nn.Module):
         position_mode: str = "none",
         record_size: int | None = None,
         records_per_token: int = 2,
+        chunked_recompute: bool = False,
+        attention_chunk_size: int = 128,
     ):
         super().__init__()
         if min(input_size, heads, key_size, value_size) <= 0:
@@ -45,6 +48,8 @@ class WorkspaceKVBridge(nn.Module):
             raise ValueError("RoPE requires an even workspace KV key size")
         if records_per_token <= 0:
             raise ValueError("records_per_token must be positive")
+        if attention_chunk_size <= 0:
+            raise ValueError("attention_chunk_size must be positive")
         self.input_size = int(input_size)
         self.record_size = int(input_size if record_size is None else record_size)
         if self.record_size <= 0:
@@ -54,6 +59,8 @@ class WorkspaceKVBridge(nn.Module):
         self.value_size = int(value_size)
         self.records_per_token = int(records_per_token)
         self.position_mode = position_mode
+        self.chunked_recompute = bool(chunked_recompute)
+        self.attention_chunk_size = int(attention_chunk_size)
         self.query = nn.Linear(input_size, heads * key_size)
         self.key = nn.Linear(self.record_size, heads * key_size)
         self.value = nn.Linear(self.record_size, heads * value_size)
@@ -155,12 +162,49 @@ class WorkspaceKVBridge(nn.Module):
         ] & state.valid[:, None, None, :]
         has_prior = allowed.any(dim=-1, keepdim=True)
         safe_allowed = allowed | (~has_prior & (key_positions == 0)[None, None, None, :])
-        read = F.scaled_dot_product_attention(
-            query,
-            state.keys.to(query.dtype),
-            state.values.to(query.dtype),
-            attn_mask=safe_allowed,
-        )
-        read = torch.where(has_prior, read, torch.zeros_like(read))
+        keys = state.keys.to(query.dtype)
+        values = state.values.to(query.dtype)
+        if self.chunked_recompute:
+            reads = []
+            for start in range(0, time, self.attention_chunk_size):
+                end = min(start + self.attention_chunk_size, time)
+                query_chunk = query[..., start:end, :]
+                allowed_chunk = safe_allowed[..., start:end, :]
+                prior_chunk = has_prior[..., start:end, :]
+
+                def attend(q_part, k_all, v_all, mask_part, has_prior_part):
+                    result = F.scaled_dot_product_attention(
+                        q_part, k_all, v_all, attn_mask=mask_part
+                    )
+                    return torch.where(
+                        has_prior_part,
+                        result,
+                        torch.zeros_like(result),
+                    )
+
+                if torch.is_grad_enabled() and any(
+                    tensor.requires_grad for tensor in (query_chunk, keys, values)
+                ):
+                    reads.append(
+                        checkpoint(
+                            attend,
+                            query_chunk,
+                            keys,
+                            values,
+                            allowed_chunk,
+                            prior_chunk,
+                            use_reentrant=False,
+                        )
+                    )
+                else:
+                    reads.append(attend(query_chunk, keys, values, allowed_chunk, prior_chunk))
+            read = (
+                torch.cat(reads, dim=-2)
+                if reads
+                else query.new_zeros((*query.shape[:-1], values.shape[-1]))
+            )
+        else:
+            read = F.scaled_dot_product_attention(query, keys, values, attn_mask=safe_allowed)
+            read = torch.where(has_prior, read, torch.zeros_like(read))
         read = read.transpose(1, 2).reshape(batch, time, self.heads * self.value_size)
         return self.output(read)

@@ -1,3 +1,3 @@
-"""initium - modular Differentiable Neural Computer research framework."""
+"""initium - modular Neural Architecture research framework."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"

@@ -101,10 +101,13 @@ token budget.
 
 For dialogue, `tools/build_oasst_dialogue.py` converts the OpenAssistant
 message-tree dataset into the runner's conversation JSONL format. It keeps
-English, non-deleted, positively reviewed, non-synthetic messages, preserves
-the dataset's train/validation split, and emits one root-to-assistant-leaf
-branch per conversation. The dataset is listed as Apache-2.0; keep its source
-and license attribution in the output metadata.
+English messages not explicitly marked deleted, rejected, or synthetic, and
+accepts messages with no tree state or `ready_for_export`. It preserves the
+dataset's train/validation split and emits one root-to-assistant-leaf branch
+per conversation. Missing review/tree metadata is currently accepted.
+Branches with a shared prefix become separate rows, so highly branching trees
+can repeat and overweight that prefix. The dataset is listed as Apache-2.0;
+keep its source and license attribution in the output metadata.
 
 Supply licensed dialogue JSONL shards, one
 conversation per line, with `conversation_id`, `split` (`train`, `validation`,
@@ -326,3 +329,76 @@ workspace and null runs from one shared checkpoint, pass the same checkpoint to
 `--resume`, use separate output directories, and keep the data, token budget,
 and schedule identical. The null arm can add `--workspace-null`; the checkpoint
 continues to preserve the shared optimizer and stream state for both branches.
+
+## Conversational reliability and data caveats
+
+The current language experiments show that this architecture can produce
+locally coherent, ordered language. The weak point in the small-model chat
+examples has looked more like dialogue data, target construction, and
+inference-time conditioning than a reason to redesign the architecture. Treat
+that as a working diagnosis from these runs, not a general claim that the
+architecture or its workspace is validated for every language task. Future
+experiments should prioritize data integrity and controlled evaluations before
+adding architectural mechanisms.
+
+Keep these observations and checks with future dialogue experiments:
+
+* The `intermediate-99k` run reported about 744 million text-token positions
+  seen and 0.253 corpus passes. This is exposure including repeated positions,
+  not 744 million unique tokens, and it excludes tokens processed by the
+  dialogue objective. For a roughly 100M-parameter model, this is still a
+  relatively small text-training budget. The often-cited roughly 20
+  tokens-per-parameter compute-optimal result comes from Transformer scaling
+  experiments; use it only as a rough reference for this custom architecture,
+  not a target or guarantee ([Hoffmann et al., 2022](https://arxiv.org/abs/2203.15556)).
+* The OASST converter expands each user-rooted tree into one row per
+  assistant-leaf branch. Shared prefixes repeat across branches, and the
+  converter does not enforce alternating roles. Audit role sequences, source
+  quality, duplicate-prefix frequency, and review metadata on the actual JSONL
+  before training.
+* The dialogue encoder keeps the full history as input but supervises assistant
+  turns only. The dialogue collator currently truncates from the right by
+  taking the first `max_sequence_tokens`; on long rows this can remove or cut
+  off the final assistant target. Measure the fraction of assistant target
+  tokens retained. Prefer constructing training windows that preserve a
+  complete assistant target and the relevant preceding context.
+* Sampling probability and loss weight are separate controls. In the
+  `intermediate-99k` run, dialogue was sampled with weight 0.44 while the
+  dialogue loss weight was 0.25; the logs show a dialogue loss near 3.11 scaled
+  to a total loss near 0.78. Report both settings and compare any loss-weight
+  change from a shared checkpoint, while measuring text retention as well as
+  held-out dialogue quality.
+* Treat adding a new data source or objective as a controlled data injection.
+  Record its source, filtering/version, sampling fraction, loss multiplier,
+  injection step/checkpoint, and token counts. Compare against a run from the
+  same checkpoint without that injection; check both the target behavior and
+  regressions on the existing fixed-panel tasks.
+* The OASST builder emits user/assistant turns but no system turns. The current
+  chat CLI's long default system prompt is therefore a training/inference
+  mismatch. An empty system prompt improved the observed `intermediate-99k`
+  samples, but did not make their answers reliable. Use an empty prompt as the
+  checkpoint's baseline; train on system messages in the same format before
+  relying on system-prompt behavior.
+* Keep tokenizer and checkpoint paired exactly. Before attributing malformed
+  words or code to model quality, verify the tokenizer fingerprint and
+  encode/decode round trips. A legacy warning about an unexpected cached scan
+  mask, with no missing model keys, is not by itself evidence of a bad load.
+* Test prompt injection separately from training-data injection. Include cases
+  where quoted text, retrieved documents, or user-provided code contain
+  instruction-like strings that conflict with the conversation request. Keep
+  untrusted content distinguishable from the actual instruction, and measure
+  whether the response follows the intended task or the embedded instruction.
+  Do not assume ordinary dialogue next-token training teaches this distinction.
+* Evaluate dialogue on a fixed held-out panel, not only sampled chats or
+  dialogue perplexity. Include direct answers, multi-turn fact recall, topic
+  continuity, code correctness, and conflicting/injected instructions. For
+  context use, compare the same follow-up with correct, removed, and swapped
+  histories. This distinguishes learning to imitate dialogue style from using
+  the preceding turns.
+
+For this model scale, define the reliability target narrowly (for example,
+short conversational replies and recall of facts in the active context). Broad,
+dependable open-domain assistance is not established by these experiments.
+Keep architecture comparisons matched, and avoid spending additional compute
+on architecture changes when the unresolved variable is dialogue data or its
+training/inference format.

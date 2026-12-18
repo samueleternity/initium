@@ -40,16 +40,34 @@ def _arguments():
         help="fallback run config for legacy checkpoints without embedded config",
     )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--max-new-tokens", type=int, default=128)
-    parser.add_argument("--temperature", type=float, default=0.8)
-    parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--temperature", type=float, default=0.75)
+    parser.add_argument("--top-p", type=float, default=0.9)
     parser.add_argument(
         "--candidates",
         type=int,
         default=1,
         help="parallel sampled replies; best mean log-probability is shown",
     )
-    parser.add_argument("--system-prompt", default="You are a helpful assistant.")
+    parser.add_argument(
+        "--candidate-batch-size",
+        type=int,
+        default=1,
+        help="candidates evaluated together; lower this to reduce GPU memory",
+    )
+    parser.add_argument(
+        "--no-repeat-ngram-size",
+        type=int,
+        default=3,
+        help="block repeated n-grams; set to 0 to disable",
+    )
+    parser.add_argument("--repetition-penalty", type=float, default=1.12)
+    parser.add_argument(
+        "--system-prompt",
+        default=(
+            "You are having a friendly, relaxed conversation with another person. Talk naturally. Be present in the conversation and pay attention to what the other person tells you. Respond to the actual meaning of each message. When someone shares something about their life, show interest and respond to what they shared. When someone asks you something, answer their question directly. When someone makes a casual remark, respond casually. Not every message needs an explanation. You can express curiosity, surprise, happiness, disagreement, or uncertainty naturally. Remember details from earlier in the conversation and bring them up when relevant. Keep your responses short and natural. One or two sentences are usually enough. Sometimes a simple response is better than a long one. Ask follow-up questions when they genuinely help the conversation. Let conversations develop naturally instead of constantly changing the subject. Do not turn ordinary conversations into lessons, tutorials, technical explanations, or instructions. Do not write programming code unless someone explicitly asks you to write code. Do not give unsolicited lists or structured explanations. Do not repeatedly describe yourself or explain what you are. Do not begin every response with an apology or generic introduction. Examples of how to respond: User: I like dogs. You: Dogs are wonderful. Do you have one? User: I have a golden retriever. You: That's lovely! What's its name? User: His name is Max. You: Max is a great name. How old is he? User: I had a difficult day. You: I'm sorry to hear that. What happened? User: The weather is beautiful today. You: It really is. Perfect weather to spend some time outside. Be genuine, attentive, relaxed, and conversational. Respond to the person, not just to their words."
+        ),
+    )
     parser.add_argument(
         "--weights",
         choices=("raw", "ema"),
@@ -128,12 +146,15 @@ class LanguageChat:
         tokenizer,
         device,
         *,
-        max_new_tokens=128,
-        temperature=0.8,
-        top_p=0.95,
+        max_new_tokens=64,
+        temperature=0.75,
+        top_p=0.9,
         candidates=1,
         system_prompt="",
         max_sequence_tokens=2048,
+        candidate_batch_size=1,
+        no_repeat_ngram_size=3,
+        repetition_penalty=1.12,
     ):
         self.model = model.eval()
         self.tokenizer = tokenizer
@@ -142,6 +163,9 @@ class LanguageChat:
         self.temperature = temperature
         self.top_p = top_p
         self.candidates = candidates
+        self.candidate_batch_size = candidate_batch_size
+        self.no_repeat_ngram_size = no_repeat_ngram_size
+        self.repetition_penalty = repetition_penalty
         self.system_prompt = system_prompt.strip()
         self.max_sequence_tokens = int(max_sequence_tokens)
         self.messages: list[tuple[str, str]] = []
@@ -200,24 +224,67 @@ class LanguageChat:
         log_prob = torch.log_softmax(logits, dim=-1).gather(1, sampled[:, None]).squeeze(1)
         return sampled, log_prob
 
+    def _block_repeated_ngrams(self, logits, sequences, prefix_length):
+        ngram_size = self.no_repeat_ngram_size
+        if ngram_size < 2:
+            return logits
+        for row, sequence in enumerate(sequences):
+            generated = sequence[prefix_length:]
+            if len(generated) < ngram_size - 1:
+                continue
+            current_prefix = generated[-(ngram_size - 1) :]
+            blocked = {
+                generated[index + ngram_size - 1]
+                for index in range(len(generated) - ngram_size + 1)
+                if generated[index : index + ngram_size - 1] == current_prefix
+            }
+            if blocked:
+                logits[row, list(blocked)] = -torch.inf
+        return logits
+
+    def _penalize_repeated_tokens(self, logits, sequences, prefix_length):
+        if self.repetition_penalty <= 1:
+            return logits
+        for row, sequence in enumerate(sequences):
+            repeated = set(sequence[prefix_length:])
+            if not repeated:
+                continue
+            ids = torch.tensor(sorted(repeated), device=logits.device, dtype=torch.long)
+            values = logits[row, ids]
+            logits[row, ids] = torch.where(
+                values > 0, values / self.repetition_penalty, values * self.repetition_penalty
+            )
+        return logits
+
+    @staticmethod
+    def _candidate_rank(sequence, prefix_length, model_score):
+        generated = sequence[prefix_length:]
+        bigrams = list(zip(generated, generated[1:]))
+        repeated_bigram_fraction = (
+            (len(bigrams) - len(set(bigrams))) / len(bigrams) if bigrams else 0.0
+        )
+        length_penalty = max(0, len(generated) - 24) * 0.015
+        return model_score - 1.5 * repeated_bigram_fraction - length_penalty
+
     @torch.inference_mode()
-    def reply(self, text):
-        prefix = self._encoded_prefix(text)
-        sequences = [prefix.copy() for _ in range(self.candidates)]
-        scores = [0.0] * self.candidates
-        score_counts = [0] * self.candidates
-        finished = [False] * self.candidates
+    def _generate_candidates(self, prefix, count):
+        sequences = [prefix.copy() for _ in range(count)]
+        scores = [0.0] * count
+        score_counts = [0] * count
+        finished = [False] * count
         for _ in range(self.max_new_tokens):
             inputs = [sequence[-self.max_sequence_tokens :] for sequence in sequences]
             batch, lengths = self._pad(inputs, self.pad_id, self.device)
             output = self.model(batch)
             rows = torch.arange(len(sequences), device=self.device)
             logits = output.logits[rows, torch.tensor(lengths, device=self.device) - 1]
+            logits = self._block_repeated_ngrams(logits, sequences, len(prefix))
+            logits = self._penalize_repeated_tokens(logits, sequences, len(prefix))
             next_ids, log_probs = self._sample(logits)
             for i, token in enumerate(next_ids.tolist()):
                 if finished[i]:
                     continue
-                if token in (self.eos_id, self.turn_end_id):
+                if token in (self.eos_id, self.turn_end_id, *self.roles.values()):
                     finished[i] = True
                     continue
                 sequences[i].append(token)
@@ -225,13 +292,26 @@ class LanguageChat:
                 score_counts[i] += 1
             if all(finished):
                 break
+        normalized_scores = [scores[i] / max(1, score_counts[i]) for i in range(len(sequences))]
+        return sequences, normalized_scores
 
-        ranked = [scores[i] / max(1, score_counts[i]) for i in range(len(sequences))]
-        best = max(range(len(ranked)), key=ranked.__getitem__)
-        response_ids = sequences[best][len(prefix) :]
+    @torch.inference_mode()
+    def reply(self, text):
+        prefix = self._encoded_prefix(text)
+        candidates, scores = [], []
+        for start in range(0, self.candidates, self.candidate_batch_size):
+            count = min(self.candidate_batch_size, self.candidates - start)
+            batch_candidates, batch_scores = self._generate_candidates(prefix, count)
+            candidates.extend(batch_candidates)
+            scores.extend(batch_scores)
+        best = max(
+            range(len(scores)),
+            key=lambda index: self._candidate_rank(candidates[index], len(prefix), scores[index]),
+        )
+        response_ids = candidates[best][len(prefix) :]
         response = self.tokenizer.decode(response_ids, skip_special_tokens=True).strip()
         self.messages.extend((("user", text), ("assistant", response)))
-        return response, ranked[best]
+        return response, scores[best]
 
     def reset(self):
         self.messages.clear()
@@ -239,8 +319,14 @@ class LanguageChat:
 
 def main():
     args = _arguments()
-    if args.max_new_tokens < 1 or args.candidates < 1:
-        raise SystemExit("--max-new-tokens and --candidates must be positive")
+    if args.max_new_tokens < 1 or args.candidates < 1 or args.candidate_batch_size < 1:
+        raise SystemExit(
+            "--max-new-tokens, --candidates, and --candidate-batch-size must be positive"
+        )
+    if args.no_repeat_ngram_size < 0:
+        raise SystemExit("--no-repeat-ngram-size must be nonnegative")
+    if args.repetition_penalty < 1:
+        raise SystemExit("--repetition-penalty must be at least 1")
     if args.temperature <= 0 or not 0 < args.top_p <= 1:
         raise SystemExit("--temperature must be positive and --top-p must be in (0, 1]")
 
@@ -286,7 +372,8 @@ def main():
     )
     if args.candidates > 1:
         print(
-            f"Generating {args.candidates} candidate replies in parallel; ranking by mean model log-probability."
+            f"Generating {args.candidates} candidate replies in batches of "
+            f"{args.candidate_batch_size}; ranking with repetition and length penalties."
         )
     del payload
 
@@ -300,6 +387,9 @@ def main():
         candidates=args.candidates,
         system_prompt=args.system_prompt,
         max_sequence_tokens=config.max_sequence_tokens,
+        candidate_batch_size=args.candidate_batch_size,
+        no_repeat_ngram_size=args.no_repeat_ngram_size,
+        repetition_penalty=args.repetition_penalty,
     )
     print("Chat ready. Commands: /reset, /quit")
     while True:
@@ -324,7 +414,10 @@ def main():
         except torch.cuda.OutOfMemoryError:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-            print("Generation ran out of GPU memory. Reduce --candidates or --max-new-tokens.")
+            print(
+                "Generation ran out of GPU memory. Reduce --candidate-batch-size, "
+                "--candidates, or --max-new-tokens."
+            )
 
 
 if __name__ == "__main__":
